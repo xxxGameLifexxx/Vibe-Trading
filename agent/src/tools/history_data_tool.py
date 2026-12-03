@@ -53,6 +53,8 @@ class HistoryDataTool(BaseTool):
     """Plan, download, inspect and read routed historical datasets."""
 
     name = "history_data"
+    repeatable = True
+    is_readonly = False
     description = (
         "Plan and resume large historical datasets with bounded local storage. "
         "Auto routes through compatible existing sources by market and interval; source pins an exact provider. "
