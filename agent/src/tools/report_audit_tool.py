@@ -34,13 +34,20 @@ from src.agent.tools import BaseTool
 
 _KV_LABEL_RE = re.compile(r"(?P<label>[一-龥A-Za-z][^|\n：:*]{1,30})[：:]\s*")
 _UNIT_PATTERN = r"亿[元美港]?元?|万亿|倍|%|[BMTxX](?![A-Za-z])"
+_USD_WORD_UNITS = {"million": "M", "billion": "B"}
+_HAN_CHARACTER = r"[\u3400-\u4dbf\u4e00-\u9fff]"
 _NUMUNIT_RE = re.compile(
     r"[~约]?\$?\s*(?:"
     r"(?P<open>[（(])\s*\$?\s*(?P<account_num>[+\-−]?[\d,，.]+)\s*"
     rf"(?P<inside_unit>{_UNIT_PATTERN})?\s*(?P<close>[）)])\s*"
     rf"(?P<outside_unit>{_UNIT_PATTERN})?"
-    r"|(?P<currency_sign>[+\-−])?\s*\$?\s*(?P<num>[+\-−]?[\d,，.]+)\s*"
-    rf"(?P<unit>{_UNIT_PATTERN})?)"
+    # Han text may touch an English monetary token without a space.
+    r"|(?P<currency_sign>[+\-−])?\s*(?:"
+    rf"(?P<currency>(?:\b|(?<={_HAN_CHARACTER}))USD)\s+|\$?\s*)"
+    r"(?P<num>[+\-−]?[\d,，.]+)"
+    # Fold ASCII scale words to match the unit keys, keeping Unicode boundaries.
+    rf"(?(currency)\s+(?P<word_unit>(?ai:million|billion))(?:\b|(?={_HAN_CHARACTER}))|"
+    rf"\s*(?P<unit>{_UNIT_PATTERN})?))"
 )
 _TABLE_SEP_RE = re.compile(r"^\|[\-\s|:]+\|$")
 
@@ -61,7 +68,9 @@ def _clean_num(s: str) -> float | None:
         return None
 
 
-def _report_value(text: str, *, prose: bool = False) -> tuple[float, str, int] | None:
+def _report_value(
+    text: str, *, prose: bool = False
+) -> tuple[float, str, int, str | None] | None:
     """Read a financial value without rescuing malformed accounting notation.
 
     Args:
@@ -69,7 +78,8 @@ def _report_value(text: str, *, prose: bool = False) -> tuple[float, str, int] |
         prose: Require a unit or currency for a parenthesized prose value.
 
     Returns:
-        Finite signed value, its unit and consumed end offset, or None.
+        Finite signed value, its unit, consumed end offset and explicit
+        currency if present, or None for an unrecognized value.
     """
     match = _NUMUNIT_RE.match(text) if prose else _NUMUNIT_RE.search(text)
     if match is None:
@@ -106,10 +116,15 @@ def _report_value(text: str, *, prose: bool = False) -> tuple[float, str, int] |
                 return None
             if value is not None and sign in {"-", "−"}:
                 value = -value
-        unit = match.group("unit") or ""
+        word_unit = match.group("word_unit")
+        unit = (
+            _USD_WORD_UNITS[word_unit.lower()]
+            if word_unit
+            else match.group("unit") or ""
+        )
     if value is None or not math.isfinite(value):
         return None
-    return value, unit, match.end()
+    return value, unit, match.end(), match.group("currency")
 
 
 def _is_valid_label(label: str) -> bool:
@@ -144,9 +159,11 @@ def _split_md_table_row(line: str) -> list[str]:
     return [c.strip().strip("*_~").strip() for c in parts]
 
 
-def _parse_md_tables(lines: list[str]) -> list[tuple[str, str, float, str, int, str]]:
-    """Parse markdown tables into (row_label, col_header, value, unit, lineno, raw)."""
-    results: list[tuple[str, str, float, str, int, str]] = []
+def _parse_md_tables(
+    lines: list[str],
+) -> list[tuple[str, str, float, str, int, str, str | None]]:
+    """Parse rows with the column header, numeric value, unit and currency."""
+    results: list[tuple[str, str, float, str, int, str, str | None]] = []
     i = 0
     while i < len(lines):
         line = lines[i].strip()
@@ -175,10 +192,18 @@ def _parse_md_tables(lines: list[str]) -> list[tuple[str, str, float, str, int, 
                         )
                         parsed = _report_value(cell)
                         if parsed is not None:
-                            val, unit, _ = parsed
+                            val, unit, _, currency = parsed
                             if val != 0 and abs(val) < 1e15:
                                 results.append(
-                                    (row_label, col_header, val, unit, i + 1, dline)
+                                    (
+                                        row_label,
+                                        col_header,
+                                        val,
+                                        unit,
+                                        i + 1,
+                                        dline,
+                                        currency,
+                                    )
                                 )
                     i += 1
                 continue
@@ -214,19 +239,26 @@ def extract_data_points(md_text: str) -> list[dict[str, Any]]:
     """Extract recognizable financial data points from a markdown report.
 
     Covers multi-column tables and ``label: value unit`` lines. De-duplicates
-    by (label, value, unit).
+    by (label, value, unit, currency).
 
     Args:
         md_text: Full markdown text of the report.
 
     Returns:
         List of point dicts: ``{id, label, reported_value, unit, raw_text,
-        line_number}``.
+        line_number}``. Explicit USD amounts also include ``currency``.
     """
     points: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    def _add(label: str, val: float | None, unit: str, lineno: int, raw: str) -> None:
+    def _add(
+        label: str,
+        val: float | None,
+        unit: str,
+        lineno: int,
+        raw: str,
+        currency: str | None,
+    ) -> None:
         label = re.sub(r"[*_`]+", "", label).strip()
         if not _is_valid_label(label):
             return
@@ -234,26 +266,29 @@ def extract_data_points(md_text: str) -> list[dict[str, Any]]:
             return
         if _QUARTER_RE.fullmatch(label.strip()):
             return
-        key = f"{label}|{round(val, 4)}|{unit}"
+        key = f"{label}|{round(val, 4)}|{unit}|{currency or ''}"
         if key in seen:
             return
         seen.add(key)
-        points.append(
-            {
-                "id": len(points) + 1,
-                "label": label,
-                "reported_value": val,
-                "unit": unit,
-                "raw_text": raw[:120],
-                "line_number": lineno,
-            }
-        )
+        point = {
+            "id": len(points) + 1,
+            "label": label,
+            "reported_value": val,
+            "unit": unit,
+            "raw_text": raw[:120],
+            "line_number": lineno,
+        }
+        if currency:
+            point["currency"] = currency
+        points.append(point)
 
     lines = _without_fenced_code(md_text.split("\n"))
 
     # 1. Multi-column tables.
     _YOY_HEADERS = {"YOY", "YOY增速", "增速", "同比", "变化", "趋势", "说明", "备注"}
-    for row_label, col_header, val, unit, lineno, raw in _parse_md_tables(lines):
+    for row_label, col_header, val, unit, lineno, raw, currency in _parse_md_tables(
+        lines
+    ):
         if not _is_valid_label(row_label):
             continue
         if col_header.upper() in _YOY_HEADERS:
@@ -263,7 +298,7 @@ def extract_data_points(md_text: str) -> list[dict[str, Any]]:
             if (col_header and col_header != row_label)
             else row_label
         )
-        _add(label, val, unit, lineno, raw)
+        _add(label, val, unit, lineno, raw, currency)
 
     # 2. ``label: value unit`` lines.
     for lineno, line in enumerate(lines, start=1):
@@ -277,9 +312,9 @@ def extract_data_points(md_text: str) -> list[dict[str, Any]]:
             cursor = m.end()
             parsed = _report_value(stripped[m.end() :], prose=True)
             if parsed is not None:
-                val, unit, consumed = parsed
+                val, unit, consumed, currency = parsed
                 cursor += consumed
-                _add(m.group("label"), val, unit, lineno, stripped)
+                _add(m.group("label"), val, unit, lineno, stripped, currency)
 
     return points
 
@@ -594,7 +629,8 @@ class ReportAuditTool(BaseTool):
                     "sample": sampled,
                     "hint": (
                         "For each point in `sample`, fetch its value from an "
-                        "authoritative source, then call the 'verdict' command "
+                        "authoritative source. Match the reported unit and "
+                        "any explicit currency before calling the 'verdict' command "
                         "with results=[{id, reported_value, fetched_value, "
                         "fetched_source, ...}]."
                     ),
