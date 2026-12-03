@@ -43,6 +43,11 @@ _NUMUNIT_RE = re.compile(
     rf"(?P<unit>{_UNIT_PATTERN})?)"
 )
 _TABLE_SEP_RE = re.compile(r"^\|[\-\s|:]+\|$")
+_UNAVAILABLE_CELL_RE = re.compile(r"n/a\b", re.IGNORECASE)
+_RANGE_TAIL_RE = re.compile(
+    r"(?:[-–—−]\s*|to\s+)(?:[（(]\s*)?[+\-−]?\s*\$?\s*(?:\d|\.\d)",
+    re.IGNORECASE,
+)
 
 _SKIP_LABELS = {
     "来源", "sources", "source", "说明", "注意", "备注", "数据来源",
@@ -62,7 +67,7 @@ def _clean_num(s: str) -> float | None:
 
 
 def _report_value(text: str, *, prose: bool = False) -> tuple[float, str, int] | None:
-    """Read a financial value without rescuing malformed accounting notation.
+    """Read a scalar financial value from a report.
 
     Args:
         text: Table cell or text immediately following a prose label.
@@ -71,6 +76,8 @@ def _report_value(text: str, *, prose: bool = False) -> tuple[float, str, int] |
     Returns:
         Finite signed value, its unit and consumed end offset, or None.
     """
+    if not prose and _UNAVAILABLE_CELL_RE.match(text):
+        return None
     match = _NUMUNIT_RE.match(text) if prose else _NUMUNIT_RE.search(text)
     if match is None:
         return None
@@ -79,7 +86,7 @@ def _report_value(text: str, *, prose: bool = False) -> tuple[float, str, int] |
     if prefix.count("(") > prefix.count(")") or prefix.count("（") > prefix.count("）"):
         return None
     suffix = text[match.end() :].lstrip()
-    if suffix.startswith((")", "）")):
+    if suffix.startswith((")", "）")) or _RANGE_TAIL_RE.match(suffix):
         return None
     if match.group("open"):
         if (match.group("open"), match.group("close")) not in {
@@ -176,7 +183,7 @@ def _parse_md_tables(lines: list[str]) -> list[tuple[str, str, float, str, int, 
                         parsed = _report_value(cell)
                         if parsed is not None:
                             val, unit, _ = parsed
-                            if val != 0 and abs(val) < 1e15:
+                            if abs(val) < 1e15:
                                 results.append(
                                     (row_label, col_header, val, unit, i + 1, dline)
                                 )
@@ -230,7 +237,7 @@ def extract_data_points(md_text: str) -> list[dict[str, Any]]:
         label = re.sub(r"[*_`]+", "", label).strip()
         if not _is_valid_label(label):
             return
-        if val is None or not math.isfinite(val) or val == 0 or abs(val) > 1e15:
+        if val is None or not math.isfinite(val) or abs(val) > 1e15:
             return
         if _QUARTER_RE.fullmatch(label.strip()):
             return
