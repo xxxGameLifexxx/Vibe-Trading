@@ -159,8 +159,8 @@ def read(gateway, operation, params, acquire, *, cacheable=True):
         raise TimeoutError("Data gateway deadline exceeded; retry shortly") from exc
 
 
-def public_data_read(*, cacheable=True):
-    """Decorate a public JSON data tool without changing its public schema."""
+def public_data_read(*, cacheable=True, cache_revision: str | None = None):
+    """Decorate a public JSON tool with an optional revision for its snapshots."""
 
     def decorate(function):
         signature = inspect.signature(function)
@@ -176,6 +176,8 @@ def public_data_read(*, cacheable=True):
             bound.apply_defaults()
             params = {k: v for k, v in bound.arguments.items() if k != "self"}
             operation = f"tool:{type(self).__module__}.{type(self).__qualname__}"
+            if cache_revision is not None:
+                operation += f":{cache_revision}"
             try:
                 return read(
                     (current_gateway.get() or get_gateway()),
