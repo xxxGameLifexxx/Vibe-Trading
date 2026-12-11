@@ -13,6 +13,7 @@ import io
 import json
 import textwrap
 from contextlib import redirect_stdout
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -20,6 +21,7 @@ import pytest
 from backtest import runner
 from backtest.engines.argentina_equity import ArgentinaEquityEngine
 from backtest.engines.composite import CompositeEngine
+from src.research_lab.execution import freeze_run, trial
 
 HOLIDAYS_2024 = {
     "2024-01-01",
@@ -141,6 +143,47 @@ def _closes_on_cash(ledger, metrics):
         assert abs(float(row["fee"]) - float(row["notional"]) * 0.001) < 1e-6
     assert cash == pytest.approx(float(ledger[-1]["cash_after"]))
     assert cash == pytest.approx(metrics["final_value"])
+
+
+def test_ypfd_research_replay_preserves_declared_quote_currency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    symbol = "YPFD.BA"
+    start, end = "2024-07-15", "2024-07-19"
+    config = _config([symbol], start, end, ar_instruments={symbol: {"kind": "share"}})
+    frame = _frame(start, end, 26_000.0, drift=0.001)
+    metrics, ledger, _, run_dir = _run(tmp_path, monkeypatch, config, {symbol: frame})
+    assert metrics["settlement_currency"] == "ARS"
+    assert len(ledger) >= 2
+
+    study = tmp_path / "study"
+    frozen_config, manifest, _, _ = freeze_run(run_dir, study)
+    replay = trial(study, "replay", frozen_config, manifest)
+
+    frozen = json.loads(manifest.read_text())
+    entry = frozen["frames"][symbol]
+    price_path = f"artifacts/ohlcv_{symbol}.csv"
+    card_path = run_dir / "run_card.json"
+    card = json.loads(card_path.read_text())
+    assert card["price_quote_currencies"] == {price_path: "ARS"}
+    assert entry["attrs"] == {"quote_currency": "ARS"}
+    assert frozen["sources"] == card["data_sources"] == ["yahoo"]
+    assert (manifest.parent / entry["path"]).read_bytes() == (
+        run_dir / price_path
+    ).read_bytes()
+    replay_dir = Path(replay["run_dir"])
+    for name in ("equity.csv", "trades.csv", "cash_ledger.csv"):
+        pd.testing.assert_frame_equal(
+            pd.read_csv(run_dir / "artifacts" / name),
+            pd.read_csv(replay_dir / "artifacts" / name),
+        )
+
+    # Older run cards lack evidence of the loader's quote currency.
+    card.pop("price_quote_currencies")
+    card_path.write_text(json.dumps(card))
+    _, legacy_manifest, _, _ = freeze_run(run_dir, tmp_path / "legacy-study")
+    legacy_entry = json.loads(legacy_manifest.read_text())["frames"][symbol]
+    assert "attrs" not in legacy_entry
 
 
 def test_ypfd_buy_and_hold_minimal_config(tmp_path, monkeypatch):

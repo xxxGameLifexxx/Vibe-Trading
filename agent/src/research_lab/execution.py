@@ -99,6 +99,12 @@ def freeze_run(
     timezones = card.get("calendar_timezones", {})
     if not isinstance(timezones, dict):
         raise ValueError("invalid calendar timezone metadata")
+    quote_currencies = card.get("price_quote_currencies", {})
+    if not isinstance(quote_currencies, dict) or any(
+        not isinstance(currency, str) or not currency
+        for currency in quote_currencies.values()
+    ):
+        raise ValueError("invalid price quote currency metadata")
     config_hash = hashlib.sha256(config_bytes).hexdigest()
     if entries.get("config.json", {}).get("sha256") != config_hash:
         raise ValueError("source configuration changed since its completed backtest; rerun it before studying it")
@@ -156,6 +162,8 @@ def freeze_run(
         frames[symbol] = {"path": filename, "sha256": digest(snapshot / filename), "rows": len(frame)}
         if zone is not None:
             frames[symbol]["timezone"] = zone
+        if relative in quote_currencies:
+            frames[symbol]["attrs"] = {"quote_currency": quote_currencies[relative]}
     strategy_entry = entries.get("code/signal_engine.py")
     strategy_bytes = code.read_bytes()
     strategy_hash = hashlib.sha256(strategy_bytes).hexdigest()
