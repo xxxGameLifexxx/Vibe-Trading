@@ -1,9 +1,7 @@
 """Tests for the stock-news tool.
 
-No request leaves the process: the Eastmoney HTTP boundary
-(:func:`backtest.loaders.eastmoney_client.throttled_get_json`) and the Yahoo
-:func:`backtest.loaders.yahoo_client.search_news` helper are mocked so the real
-client + tool parsing run fully offline.
+Eastmoney's transport and Yahoo's search helper or transport are mocked so
+tool parsing runs fully offline.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ import json
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 
 from backtest.loaders import eastmoney_client, yahoo_client
 from src.tools.stock_news_tool import (
@@ -188,6 +187,35 @@ class TestExecuteSuccess:
         assert out["market"] == "hk"
         assert out["source"] == "yahoo"
         assert out["data"]["articles"][0]["title"] == "Apple unveils new products"
+
+    @pytest.mark.parametrize(
+        ("code", "query", "market"),
+        [
+            ("BRK.A.US", "BRK-A", "us"),
+            ("BRK-A.US", "BRK-A", "us"),
+            ("BRK.B.US", "BRK-B", "us"),
+            ("BRK-B.US", "BRK-B", "us"),
+            (" brk.b.us ", "brk-b", "us"),
+            ("AAPL.US", "AAPL", "us"),
+            ("00700.HK", "00700", "hk"),
+            ("petr4.sa", "PETR4.SA", "br"),
+        ],
+    )
+    def test_yahoo_search_request_preserves_symbol_identity(
+        self, code: str, query: str, market: str
+    ) -> None:
+        with patch.object(
+            yahoo_client, "throttled_get_json", return_value={"news": []}
+        ) as request:
+            out = json.loads(StockNewsTool().execute(code=code, limit=7))
+
+        request.assert_called_once()
+        assert request.call_args.args == (yahoo_client._SEARCH_BASE,)
+        assert request.call_args.kwargs["params"] == {"q": query, "newsCount": 7}
+        assert out["ok"] is True
+        assert out["source"] == "yahoo"
+        assert out["market"] == market
+        assert out["data"] == {"scope": "stock", "code": code.strip(), "articles": []}
 
     def test_yahoo_empty_news_returns_empty_articles(self) -> None:
         with patch.object(yahoo_client, "search_news", return_value=[]):
