@@ -17,6 +17,11 @@ still match the strategy and every exported OHLCV snapshot. A changed or
 missing file is refused; rerun that backtest to create a new baseline. Replays
 preserve the precision of saved prices, including in narrower trial windows.
 
+BYMA backtests that restate CEDEAR prices around a ratio change also save the
+prices from before preparation. Research Lab uses those inputs to apply the
+ratio and lot rules for each trial window. Rerun older baselines that recorded
+a restatement without saving these inputs.
+
 Market-engine backtests also save the opening and closing prices of the external
 benchmark they used. Research Lab replays those prices separately from the
 portfolio. It selects the saved bars in each trial window without rebuilding

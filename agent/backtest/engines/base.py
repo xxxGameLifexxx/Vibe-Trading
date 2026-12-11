@@ -1027,6 +1027,12 @@ class BaseEngine(ABC):
             data_map = _maybe_enrich_fundamentals(data_map, config)
             data_map = _maybe_enrich_events(data_map, config)
         data_map = self.prepare_market_data(data_map)
+        # CSV cannot retain the quote currency of the prepared bars.
+        price_quote_currencies = {}
+        for code, frame in data_map.items():
+            currency = frame.attrs.get("quote_currency")
+            if isinstance(currency, str) and currency:
+                price_quote_currencies[f"artifacts/ohlcv_{code}.csv"] = currency
 
         # 2. Generate signals
         signal_map = signal_engine.generate(data_map)
@@ -1319,6 +1325,7 @@ class BaseEngine(ABC):
             strategy_path=run_dir / "code" / "signal_engine.py",
             warnings=card_warnings or None,
             benchmark_input=benchmark_input,
+            price_quote_currencies=price_quote_currencies,
             calendar_timezones={
                 path: zone for path, zone in serialized_zones.items() if zone is not None
             },

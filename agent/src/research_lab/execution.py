@@ -18,6 +18,8 @@ import pandas as pd
 from backtest.frozen import (
     BENCHMARK_PRICE_ARTIFACT,
     BENCHMARK_PRICE_FILENAME,
+    BYMA_PREPARATION_ARTIFACT,
+    byma_replay_input_artifact,
     calendar_timezone,
     frozen_benchmark_entry,
     read_benchmark_prices,
@@ -73,6 +75,24 @@ def constructor_defaults(source: str) -> dict[str, Any]:
     return {}
 
 
+def _restated_byma_symbols(run: Path, entries: dict[str, dict]) -> set[str]:
+    if BYMA_PREPARATION_ARTIFACT not in entries:
+        return set()
+    raw = read_frozen_input(run, entries[BYMA_PREPARATION_ARTIFACT], "BYMA preparation")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("invalid BYMA preparation metadata")
+    adjustments = data.get("ar_cedear_ratio_adjustments", [])
+    if not isinstance(adjustments, list) or any(
+        not isinstance(event, dict)
+        or not isinstance(event.get("symbol"), str)
+        or not isinstance(event.get("rescaled_prior_bars"), bool)
+        for event in adjustments
+    ):
+        raise ValueError("invalid BYMA ratio preparation metadata")
+    return {event["symbol"] for event in adjustments if event["rescaled_prior_bars"]}
+
+
 def freeze_run(
     run: Path, destination: Path, *, use_evaluation_calendar: bool = False
 ) -> tuple[dict, Path, pd.DatetimeIndex, str]:
@@ -99,6 +119,12 @@ def freeze_run(
     timezones = card.get("calendar_timezones", {})
     if not isinstance(timezones, dict):
         raise ValueError("invalid calendar timezone metadata")
+    quote_currencies = card.get("price_quote_currencies", {})
+    if not isinstance(quote_currencies, dict) or any(
+        not isinstance(currency, str) or not currency
+        for currency in quote_currencies.values()
+    ):
+        raise ValueError("invalid price quote currency metadata")
     config_hash = hashlib.sha256(config_bytes).hexdigest()
     if entries.get("config.json", {}).get("sha256") != config_hash:
         raise ValueError("source configuration changed since its completed backtest; rerun it before studying it")
@@ -117,6 +143,7 @@ def freeze_run(
         use_evaluation_calendar and "artifacts/equity.csv" in unsupported
     ):
         raise ValueError("source run has an unsupported calendar timezone")
+    restated_byma = _restated_byma_symbols(run, entries)
     frames = {}
     calendar = None
     snapshot = destination / "snapshot"
@@ -134,6 +161,16 @@ def freeze_run(
         frame = read_calendar_csv(raw, zone)
         if not isinstance(frame.index, pd.DatetimeIndex) or not frame.index.is_unique:
             raise ValueError(f"price snapshot has an invalid calendar: {symbol}")
+        if symbol in restated_byma:
+            source_input = byma_replay_input_artifact(symbol)
+            if source_input not in entries:
+                raise ValueError(
+                    f"{symbol}: source run restated CEDEAR prices without saving the "
+                    "original prices; rerun its backtest"
+                )
+            raw = read_frozen_input(run, entries[source_input], symbol)
+            if not read_calendar_csv(raw, zone).index.equals(frame.index):
+                raise ValueError(f"BYMA replay input calendar does not match: {symbol}")
         frame = frame.sort_index()
         if calendar is None:
             calendar = frame.index
@@ -156,6 +193,8 @@ def freeze_run(
         frames[symbol] = {"path": filename, "sha256": digest(snapshot / filename), "rows": len(frame)}
         if zone is not None:
             frames[symbol]["timezone"] = zone
+        if relative in quote_currencies:
+            frames[symbol]["attrs"] = {"quote_currency": quote_currencies[relative]}
     strategy_entry = entries.get("code/signal_engine.py")
     strategy_bytes = code.read_bytes()
     strategy_hash = hashlib.sha256(strategy_bytes).hexdigest()

@@ -10,6 +10,7 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -17,6 +18,12 @@ from backtest.loaders.base import validate_ohlc
 
 BENCHMARK_PRICE_FILENAME = "benchmark_prices.csv"
 BENCHMARK_PRICE_ARTIFACT = f"artifacts/{BENCHMARK_PRICE_FILENAME}"
+BYMA_PREPARATION_ARTIFACT = "artifacts/byma_preparation.json"
+
+
+def byma_replay_input_artifact(symbol: str) -> str:
+    """Locate the source-unit prices for a restated CEDEAR."""
+    return f"artifacts/byma_replay_inputs/{quote(symbol, safe='')}.csv"
 
 
 @dataclass(frozen=True)

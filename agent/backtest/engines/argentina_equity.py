@@ -65,6 +65,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 import pandas as pd
 
 from backtest.engines.base import BaseEngine
+from backtest.frozen import BYMA_PREPARATION_ARTIFACT, byma_replay_input_artifact
 
 # ── price basis and instrument metadata ──
 
@@ -414,6 +415,7 @@ class ArgentinaEquityEngine(BaseEngine):
         if self.tick_table is not None and self.tick_table not in _TICK_TABLES:
             raise ValueError(f"ar_tick_table must be one of {tuple(_TICK_TABLES)}")
         self.ratio_adjustments: List[dict] = []
+        self._byma_replay_inputs: Dict[str, pd.DataFrame] = {}
         self.dropped_no_trade_dates: List[str] = []
         self.slippage_rate = _rate(config.get("ar_slippage", 0.0), "ar_slippage")
         if "ar_brokerage_rate" in config:
@@ -470,6 +472,7 @@ class ArgentinaEquityEngine(BaseEngine):
         self, data_map: Dict[str, pd.DataFrame]
     ) -> Dict[str, pd.DataFrame]:
         """Resolve metadata, keep traded sessions, put CEDEAR prices on one unit basis."""
+        self._byma_replay_inputs.clear()
         problems: List[str] = []
         for symbol in data_map:
             if not symbol.upper().endswith(".BA"):
@@ -507,7 +510,7 @@ class ArgentinaEquityEngine(BaseEngine):
             frame = frame[keep]
             info = self._instrument(symbol)
             if info["kind"] == "cedear":
-                frame, events = reconcile_ratio_changes(
+                adjusted, events = reconcile_ratio_changes(
                     frame,
                     symbol,
                     info["ratio_history"],
@@ -519,6 +522,9 @@ class ArgentinaEquityEngine(BaseEngine):
                         f"{symbol}: ratio change(s) on {', '.join(missing)} need the depositary "
                         "credit_date of the additional certificates"
                     )
+                if any(event["rescaled_prior_bars"] for event in events):
+                    self._byma_replay_inputs[symbol] = frame
+                frame = adjusted
                 self.ratio_adjustments.extend(events)
             limit = (
                 self.max_cedear_move
@@ -806,9 +812,13 @@ def argentina_diagnostics(
 def write_byma_artifacts(
     run_dir: Any, state: BaseEngine, rules: ArgentinaEquityEngine
 ) -> None:
-    """``artifacts/cash_ledger.csv`` and ``artifacts/byma_preparation.json``."""
+    """Save the cash ledger, preparation results and prices needed for replay."""
     out = Path(run_dir) / "artifacts"
     out.mkdir(parents=True, exist_ok=True)
+    for symbol, frame in rules._byma_replay_inputs.items():
+        path = Path(run_dir) / byma_replay_input_artifact(symbol)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_csv(path)
     columns = [
         "timestamp",
         "code",
@@ -831,7 +841,7 @@ def write_byma_artifacts(
     diagnostics = argentina_diagnostics(state, rules)
     diagnostics["ar_unliquidated_positions"] = list(state.unliquidated_positions)
     diagnostics["ar_dropped_no_trade_dates"] = list(rules.dropped_no_trade_dates)
-    (out / "byma_preparation.json").write_text(
+    (Path(run_dir) / BYMA_PREPARATION_ARTIFACT).write_text(
         json.dumps(diagnostics, indent=2, ensure_ascii=False, default=str) + "\n",
         encoding="utf-8",
     )

@@ -176,6 +176,7 @@ def write_run_card(
     artifact_refs: Sequence[Mapping[str, Any]] | None = None,
     tool_traces: Sequence[Mapping[str, Any]] | None = None,
     benchmark_input: Mapping[str, str] | None = None,
+    price_quote_currencies: Mapping[str, str] | None = None,
     calendar_timezones: Mapping[str, str] | None = None,
     calendar_timezone_groups: Mapping[str, int] | None = None,
     unsupported_calendar_timezones: Sequence[str] | None = None,
@@ -196,6 +197,7 @@ def write_run_card(
             before serialization.
         benchmark_input: Ticker and artifact path for the reference prices used
             by this run, with a source timezone when applicable.
+        price_quote_currencies: Declared quote currencies keyed by OHLCV artifact path.
         calendar_timezones: Source timezones keyed by price or equity artifact path.
         calendar_timezone_groups: Instrument groups sharing the original timezone.
         unsupported_calendar_timezones: Artifacts whose timezone cannot be replayed.
@@ -234,6 +236,8 @@ def write_run_card(
         card["unsupported_calendar_timezones"] = list(unsupported_calendar_timezones)
     if calendar_timezones:
         card["calendar_timezones"] = dict(calendar_timezones)
+    if price_quote_currencies:
+        card["price_quote_currencies"] = dict(price_quote_currencies)
     if benchmark_input is not None:
         card["benchmark_input"] = dict(benchmark_input)
     if config.get("engine", "daily") == "daily":
