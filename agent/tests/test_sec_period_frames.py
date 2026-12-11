@@ -153,11 +153,65 @@ class TestFiscalQ4Synthesis:
         q4 = by_end["2024-09-28"]
         assert q4["Revenues"] == 400 - (120 + 90 + 85)
         assert q4["FISCAL_PERIOD"] == "Q4"
+        assert q4["PERIOD_START"] == "2024-06-30"
+        assert q4["PERIOD_DAYS"] == 90
 
     def test_a_derived_quarter_is_labelled_as_derived(self):
         periods = _fetch(_facts(self._NO_Q4_FILED), period="quarter")
         q4 = next(p for p in periods if p["REPORT_DATE"] == "2024-09-28")
         assert q4["DERIVED"] == "FY - (Q1 + Q2 + Q3)"
+
+    @pytest.mark.parametrize(
+        ("q3_filed", "expected_latest"),
+        [("2025-08-01", "2025-10-31"), ("2026-08-07", "2026-08-07")],
+        ids=["annual-revision-later", "quarter-revision-later"],
+    )
+    def test_q4_last_filed_tracks_the_selected_operands(
+        self, q3_filed: str, expected_latest: str
+    ) -> None:
+        revised_q3 = _row(
+            "2024-03-31",
+            "2024-06-29",
+            87,
+            fy=2024,
+            fp="Q3",
+            form="10-Q/A",
+            accn="q3a",
+            filed=q3_filed,
+        )
+        comparative_fy = _row(
+            "2023-10-01",
+            "2024-09-28",
+            420,
+            fy=2025,
+            fp="FY",
+            form="10-K",
+            accn="k25",
+            filed="2025-10-31",
+        )
+        annual_gross_profit = _row(
+            "2023-10-01",
+            "2024-09-28",
+            201,
+            fy=2026,
+            fp="FY",
+            form="10-K",
+            accn="k26",
+            filed="2026-10-30",
+        )
+        facts = _facts([*self._NO_Q4_FILED, revised_q3, comparative_fy])
+        facts["facts"]["us-gaap"]["GrossProfit"] = {
+            "units": {"USD": [annual_gross_profit]}
+        }
+
+        periods = _fetch(facts, statement="income", period="quarter")
+        q4 = next(p for p in periods if p["REPORT_DATE"] == "2024-09-28")
+        assert q4["Revenues"] == 123
+        assert q4["_units"] == {"Revenues": "USD"}
+        assert "GrossProfit" not in q4
+        assert q4["ACCESSION"] == "k24"
+        assert q4["FILED"] == "2024-11-01"
+        assert q4["LAST_FILED"] == expected_latest
 
     def test_a_filed_q4_is_not_overwritten_by_a_derived_one(self):
         periods = _fetch(_facts(_TENK_COLLISION), period="quarter")

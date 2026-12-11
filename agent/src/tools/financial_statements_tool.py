@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import date, timedelta
 from typing import Any
 
 from backtest.loaders import sec_frames
@@ -577,14 +578,12 @@ def _synthesize_fiscal_q4(
     frames: dict[tuple[Any, Any], dict[str, Any]],
     annual_frames: dict[tuple[Any, Any], dict[str, Any]],
 ) -> None:
-    """Derive fiscal Q4 rows, which issuers report only inside the 10-K.
+    """Derive fiscal Q4 rows when there is no filed quarter at fiscal year-end.
 
-    Flow concepts are never filed as a standalone Q4 duration frame, so without
-    this the fourth quarter simply vanishes from a quarterly series. It is
-    derived as ``FY - (Q1 + Q2 + Q3)``, the same way
-    :mod:`backtest.loaders.fundamentals_loader` derives it for the PIT panel,
-    and marked ``DERIVED`` so a computed figure is never mistaken for a filed
-    one.
+    Without a standalone Q4 duration frame, the fourth quarter would vanish
+    from the series. Derive it as ``FY - (Q1 + Q2 + Q3)``, the same way
+    :mod:`backtest.loaders.fundamentals_loader` derives it for the PIT panel.
+    Mark the result ``DERIVED`` to distinguish it from a filed fact.
 
     Args:
         frames: True-quarter period records; synthesized rows are added here.
@@ -618,10 +617,14 @@ def _synthesize_fiscal_q4(
         }
         if not values:
             continue
-        q4_start = max(quarter["REPORT_DATE"] for quarter in inside)
-        filed = max(
-            [annual["FILED"] or ""] + [quarter["FILED"] or "" for quarter in inside]
-        )
+        q3_end = max(quarter["REPORT_DATE"] for quarter in inside)
+        q4_start = (date.fromisoformat(q3_end) + timedelta(days=1)).isoformat()
+        operands = [annual, *inside]
+        filed = max(operand["FILED"] or "" for operand in operands)
+        filed_by_concept = {
+            concept: max(operand["_filed"][concept] for operand in operands)
+            for concept in values
+        }
         record = {
             "REPORT_DATE": end,
             "PERIOD_START": q4_start,
@@ -632,10 +635,10 @@ def _synthesize_fiscal_q4(
             "FORM": annual["FORM"],
             "ACCESSION": annual["ACCESSION"],
             "FILED": filed or None,
-            "LAST_FILED": filed or None,
+            "LAST_FILED": max(filed_by_concept.values()) or None,
             "DERIVED": "FY - (Q1 + Q2 + Q3)",
             "_units": {concept: annual["_units"][concept] for concept in values},
-            "_filed": {},
+            "_filed": filed_by_concept,
         }
         record.update(values)
         frames[(q4_start, end)] = record
