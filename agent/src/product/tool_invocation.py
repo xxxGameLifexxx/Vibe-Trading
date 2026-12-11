@@ -164,10 +164,10 @@ class ToolInvocation:
                 }), 0
 
         cache = self.successful_reads
+        tool = self.env.registry.get(tool_name) if cache is not None else None
         key = None
         # The node cache outlives the ledger and cannot grant identity in a retry.
         if readonly and cache is not None and tool_name != "search_symbol":
-            tool = self.env.registry.get(tool_name)
             bind_workspace = getattr(tool, "workspace_arguments", None)
             normalized, refusal = bind_workspace(effective_args) if bind_workspace else (effective_args, None)
             if refusal is None:
@@ -200,13 +200,16 @@ class ToolInvocation:
             heartbeat=heartbeat, set_emitter=_set_emitter, post_result=prepared.post_result,
         )
 
-        if self.stop_on_unknown is not None or key is not None:
+        if self.stop_on_unknown is not None or cache is not None:
             payload = parse_tool_payload(result) or {}
             if payload.get("outcome") == "unknown":
                 if self.stop_on_unknown is not None:
                     self.stop_on_unknown()
-            elif key is not None and _is_tool_success(result):
-                cache[key] = redact_tool_result(result)
+            elif cache is not None and _is_tool_success(result):
+                if key is not None:
+                    cache[key] = redact_tool_result(result)
+                elif not readonly and getattr(tool, "invalidates_readonly_cache", True):
+                    cache.clear()
         return result, elapsed_ms
 
     def _is_order_tool(self, tool_name: str) -> bool:

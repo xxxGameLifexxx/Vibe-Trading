@@ -296,6 +296,8 @@ Risk X-Ray includes `risk_contributions` in the Agent tool response and saved JS
 | Research history | Search older sessions and reopen a saved run. Copy prompts or answers to the clipboard, save a dated conclusion with its evidence, and compare revisions when the investment case changes. |
 | Run records | Inspect the data source, model, execution record and metric references behind a backtest. Reopen the saved trades and equity curve to check a reported figure. |
 
+Swarm workers can reuse successful reads when resuming a checkpoint. After a successful workspace write, a subsequent read checks the updated workspace.
+
 <!-- BEGIN GENERATED broker-capability-matrix -->
 
 ### Broker support at a glance
