@@ -192,8 +192,8 @@ def parse_response(ai_message: Any, *, cancelled: bool = False) -> contracts.LLM
         calls.
 
     Raises:
-        ValueError: If a non-cancelled response has invalid, incomplete, non-object, or truncated
-            tool arguments.
+        ValueError: If a non-cancelled response has invalid, incomplete, non-object,
+            or truncated tool arguments, or executable calls have duplicate IDs.
     """
     usage = getattr(ai_message, "usage_metadata", None)
     # Cast SDK usage objects before persisting them.
@@ -273,6 +273,10 @@ def parse_response(ai_message: Any, *, cancelled: bool = False) -> contracts.LLM
     ):
         raise ValueError("Provider truncated a tool call; no tools were executed")
     content_filter_triggered = is_content_filter_triggered(raw_finish_reason)
+    if not cancelled and not content_filter_triggered:
+        call_ids = [call.id for call in tool_calls if call.id]
+        if len(call_ids) != len(set(call_ids)):
+            raise ValueError("Provider returned duplicate tool-call IDs")
 
     return contracts.LLMResponse(
         content="" if dsml_tool_calls else content,
