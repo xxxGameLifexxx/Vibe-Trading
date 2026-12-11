@@ -48,7 +48,7 @@ def _finite(value: float | None) -> float | None:
 
 
 def _validate_weights(
-    closes: pd.DataFrame, weights: Mapping[str, float]
+    symbols: set[str], weights: Mapping[str, float]
 ) -> tuple[dict[str, float], list[str]]:
     """Validate weights and preserve the exposure semantics for each book type.
 
@@ -63,7 +63,7 @@ def _validate_weights(
     if not weights:
         raise ValueError("weights must name at least one symbol")
 
-    unknown = [sym for sym in weights if sym not in closes.columns]
+    unknown = [sym for sym in weights if sym not in symbols]
     if unknown:
         raise ValueError(
             f"weights reference symbols with no price data: {sorted(unknown)}"
@@ -97,7 +97,7 @@ def _validate_weights(
 
 
 def compute_risk_xray(
-    closes: pd.DataFrame,
+    closes: pd.DataFrame | Mapping[str, pd.Series],
     weights: Mapping[str, float],
     *,
     periods_per_year: int | None = PERIODS_PER_YEAR,
@@ -107,7 +107,8 @@ def compute_risk_xray(
     """Compute the risk x-ray for a weighted basket.
 
     Args:
-        closes: Close-price panel, one column per symbol, sorted by date.
+        closes: A sorted close-price panel, or individual close series to
+            align after excluding positions with insufficient history.
         weights: Symbol → weight. Long-only weights are normalized to sum 1 with
             a warning when needed. Long/short weights preserve their actual
             exposure; concentration is computed from gross shares instead.
@@ -127,20 +128,25 @@ def compute_risk_xray(
         ValueError: On unusable input (empty panel, bad weights, or nothing
             left after the history filter / calendar alignment).
     """
-    if closes is None or closes.empty:
+    if (
+        closes is None
+        or not len(closes)
+        or (isinstance(closes, pd.DataFrame) and closes.empty)
+    ):
         raise ValueError("price panel is empty")
-    frame = closes.dropna(axis=1, how="all")
-    if frame.empty:
+    counts = {symbol: int(prices.count()) for symbol, prices in closes.items()}
+    available = {symbol for symbol, count in counts.items() if count > 0}
+    if not available:
         raise ValueError("price panel has no non-NaN closes")
 
-    weights, warnings = _validate_weights(frame, weights)
+    weights, warnings = _validate_weights(available, weights)
 
     # History filter: thin symbols are excluded rather than allowed to skew
     # the whole x-ray on a handful of bars.
     kept: list[str] = []
     skipped: list[dict[str, str]] = []
     for sym in weights:
-        valid = int(frame[sym].count())
+        valid = counts[sym]
         if valid < min_history:
             skipped.append(
                 {
@@ -169,7 +175,11 @@ def compute_risk_xray(
                 "weights renormalized over symbols that survived the history filter"
             )
 
-    aligned = frame[kept].dropna(axis=0, how="any")
+    if isinstance(closes, pd.DataFrame):
+        frame = closes[kept]
+    else:
+        frame = pd.DataFrame({symbol: closes[symbol] for symbol in kept}).sort_index()
+    aligned = frame.dropna(axis=0, how="any")
     if len(aligned) < 2:
         raise ValueError(
             "fewer than 2 shared trading days after aligning calendars across symbols"
@@ -178,7 +188,7 @@ def compute_risk_xray(
     # Compute each one-bar return before dropping incomplete shared dates.
     # Otherwise an interior missing close becomes a multi-bar move presented
     # as one observation and distorts volatility and tail risk.
-    returns = frame[kept].pct_change(fill_method=None).dropna(how="any")
+    returns = frame.pct_change(fill_method=None).dropna(how="any")
     if returns.empty:
         raise ValueError("no overlapping return observations across symbols")
 
@@ -186,8 +196,8 @@ def compute_risk_xray(
     port = returns.to_numpy(dtype=float) @ w
     port_returns = pd.Series(port, index=returns.index)
     # The row before the first valid return always has closes for every kept symbol.
-    first_return_position = frame[kept].index.get_loc(returns.index[0])
-    entry_label = frame[kept].index[first_return_position - 1]
+    first_return_position = frame.index.get_loc(returns.index[0])
+    entry_label = frame.index[first_return_position - 1]
 
     result: dict[str, Any] = {
         "inputs": {

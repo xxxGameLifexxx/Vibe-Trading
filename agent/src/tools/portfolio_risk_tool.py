@@ -14,10 +14,11 @@ import logging
 import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pandas as pd
 
-from backtest.metrics import calc_bars_per_year
+from backtest.metrics import _normalize_interval, calc_bars_per_year
 from backtest.risk_xray import MIN_HISTORY_DAYS, PERIODS_PER_YEAR, compute_risk_xray
 from src.agent.tools import BaseTool
 from src.market_data import fetch_market_data
@@ -31,6 +32,67 @@ _MAX_SYMBOLS = 50
 # ``DataFrame.reset_index().to_dict("records")`` — loaders name the index
 # differently ("date", "datetime", "trade_date", ...).
 _DATE_KEYS = ("date", "datetime", "trade_date", "time", "timestamp")
+
+
+def _intraday_provenance(source: Mapping[str, Any]) -> Mapping[str, Any]:
+    provider = source.get("source")
+    if provider in {"yahoo", "okx", "ccxt", "binance"}:
+        # These adapters keep bar-open epochs as naive UTC labels. Binance
+        # uses CCXT's parser. Missing metadata does not change those clocks.
+        return {"timezone": "UTC", "timestamp_basis": "bar_open", **source}
+    if provider in {"local", "mt5", "nobitex", "wallex"}:
+        # LocalLoader normalizes intraday labels to UTC. The other three
+        # convert epoch seconds. This establishes the clock only.
+        return {"timezone": "UTC", **source}
+    return source
+
+
+def _intraday_index(
+    index: pd.Index, timezone_name: str | None
+) -> pd.DatetimeIndex | None:
+    if isinstance(index, pd.RangeIndex):
+        return None
+    labels = index.astype(str)
+    has_offset = labels.str.contains(r"(?:Z|[+-]\d{2}:?\d{2})$")
+    if has_offset.any() and not has_offset.all():
+        return None
+    times = pd.to_datetime(
+        labels, format="ISO8601", errors="coerce", utc=bool(has_offset.all())
+    )
+    if times.tz is None and timezone_name:
+        try:
+            times = times.tz_localize(
+                ZoneInfo(timezone_name), ambiguous="NaT", nonexistent="NaT"
+            )
+        except (ValueError, ZoneInfoNotFoundError):
+            return None
+    if times.hasnans or times.has_duplicates:
+        return None
+    return times if times.tz is None else times.tz_convert("UTC")
+
+
+def _align_intraday_closes(
+    prices: dict[str, pd.Series], provenance: Mapping[str, Any]
+) -> None:
+    retained = [
+        symbol
+        for symbol, series in prices.items()
+        if series.count() >= MIN_HISTORY_DAYS
+    ]
+    timestamp_bases = set()
+    for symbol in retained:
+        info = _intraday_provenance(provenance.get(symbol, {}))
+        if info.get("timestamp_basis"):
+            timestamp_bases.add(info["timestamp_basis"])
+        times = _intraday_index(prices[symbol].index, info.get("timezone"))
+        if len(retained) > 1 and (times is None or times.tz is None):
+            raise ValueError(
+                f"cannot align intraday prices for {symbol}: timestamps require an offset or a known source timezone"
+            )
+        if times is not None:
+            prices[symbol] = prices[symbol].set_axis(times).sort_index()
+    if len(timestamp_bases) > 1:
+        raise ValueError("cannot align intraday prices with different timestamp bases")
 
 
 class PortfolioRiskXrayTool(BaseTool):
@@ -114,10 +176,13 @@ class PortfolioRiskXrayTool(BaseTool):
         symbols = [symbol for symbol in symbols if symbol in weights]
         source = str(kwargs.get("source") or "auto")
         interval = str(kwargs.get("interval") or "1D").strip()
+        token = _normalize_interval(interval)
+        intraday = token not in {"1D", "1W", "1M"}
         start_date, end_date = self._parse_dates(
             kwargs.get("start_date"), kwargs.get("end_date"), interval
         )
 
+        fetch_options = {"include_provenance": True} if intraday else {}
         raw = self._fetch(
             codes=symbols,
             start_date=start_date,
@@ -127,19 +192,23 @@ class PortfolioRiskXrayTool(BaseTool):
             # Volatility, VaR/ES and drawdown need consecutive bars; the
             # shared row cap would sample the series down on longer windows.
             max_rows=0,
+            **fetch_options,
         )
-        closes = self._closes_frame(raw, symbols)
+        prices = self._close_series(raw, symbols)
         unresolved = raw.get("_unresolved") if isinstance(raw, Mapping) else None
+        if intraday:
+            _align_intraday_closes(prices, raw.get("_provenance") or {})
 
         # Calendar bars have the same annual count across markets; preserve
         # the existing daily convention for other intervals.
-        token = interval.strip()
         periods_per_year = (
-            calc_bars_per_year(token)
-            if token == "1M" or token.lower() == "1w"
-            else PERIODS_PER_YEAR
+            calc_bars_per_year(token) if token in {"1W", "1M"} else PERIODS_PER_YEAR
         )
-        report = compute_risk_xray(closes, weights, periods_per_year=periods_per_year)
+        report = compute_risk_xray(
+            prices if intraday else pd.DataFrame(prices),
+            weights,
+            periods_per_year=periods_per_year,
+        )
         envelope = {
             "status": "ok",
             "data": report,
@@ -208,8 +277,8 @@ class PortfolioRiskXrayTool(BaseTool):
         return start.isoformat(), end.isoformat()
 
     @staticmethod
-    def _closes_frame(raw: Mapping[str, Any], symbols: list[str]) -> pd.DataFrame:
-        """Shape the fetch envelope into a date-indexed close-price panel."""
+    def _close_series(raw: Mapping[str, Any], symbols: list[str]) -> dict[str, pd.Series]:
+        """Extract each price series before aligning dates across holdings."""
         series: dict[str, pd.Series] = {}
         for sym in symbols:
             records = raw.get(sym)
@@ -239,4 +308,4 @@ class PortfolioRiskXrayTool(BaseTool):
                 series[sym] = pd.Series(prices, index=times, name=sym).sort_index()
         if not series:
             raise ValueError("no close prices returned for any requested symbol")
-        return pd.DataFrame(series)
+        return series

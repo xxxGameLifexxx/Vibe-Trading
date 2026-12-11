@@ -276,6 +276,8 @@ Yahoo `4H`/`4h` requests aggregate hourly OHLCV into four-hour bars aligned to U
 
 Risk X-Ray includes `risk_contributions` in the Agent tool response and saved JSON/Markdown reports. Components use `weight × Cov(asset return, portfolio return) / portfolio volatility`, with the same sample and annualization as total volatility. Each `assets` row names its `symbol`; `risk_contribution` is annualized decimal volatility and `contribution_pct` is in percentage points. They add up to total volatility, not portfolio return. A hedge can have a negative risk share, and another holding can exceed 100%; shares are unavailable for zero volatility or an insufficient sample. This is a historical weighted-basket diagnosis, not realized PnL attribution or a forecast. The `portfolio_risk_xray` tool does not request prices for symbols with an explicit zero weight or include them in the sample.
 
+The `portfolio_risk_xray` tool aligns intraday timestamps in UTC when an explicit offset or serving-source clock identifies the instant. Older yfinance cache entries can lack the timezone needed to align a basket. If a retained holding's timestamps cannot be aligned reliably, the tool returns an error for the multi-holding request.
+
 ### Accounts and trading
 
 | Feature | What you can do |
