@@ -127,8 +127,17 @@ def leg_iv(S: float, K: float, base_iv: float, skew: float, curvature: float) ->
 # --- Option positions ---
 
 
+def _calendar_timestamp(timestamp: pd.Timestamp, calendar_tz: Any) -> pd.Timestamp:
+    """Express a timestamp in the underlying's calendar when both have zones."""
+    if calendar_tz is not None and timestamp.tz is not None:
+        return timestamp.tz_convert(calendar_tz)
+    return timestamp
+
+
 def _time_until_expiry(
-    expiry: pd.Timestamp, current_date: pd.Timestamp, calendar_tz: Any = None,
+    expiry: pd.Timestamp,
+    current_date: pd.Timestamp,
+    calendar_tz: Any = None,
 ) -> pd.Timedelta:
     """Use local calendar time for unzoned expiries, instants for zoned ones.
 
@@ -137,11 +146,11 @@ def _time_until_expiry(
     """
     current_date = pd.Timestamp(current_date)
     if expiry.tz is None:
-        if calendar_tz is not None and current_date.tz is not None:
-            current_date = current_date.tz_convert(calendar_tz)
-        current_date = current_date.tz_localize(None)
+        current_date = _calendar_timestamp(current_date, calendar_tz).tz_localize(None)
     elif current_date.tz is None:
-        current_date = current_date.tz_localize(calendar_tz if calendar_tz is not None else expiry.tz)
+        current_date = current_date.tz_localize(
+            calendar_tz if calendar_tz is not None else expiry.tz
+        )
     return expiry - current_date
 
 
@@ -294,19 +303,14 @@ def run_options_backtest(
         all_dates.update(df.index)
     full_dates = sorted(all_dates)
 
-    # Warm-up bars primed the signal engine above; from here they do not exist,
-    # so nothing they contain reaches a fill, the equity curve or a metric. The
-    # full range stays available for the previous-bar lookup, so a signal dated
-    # the last warm-up bar fills on the first evaluated bar -- the equity
-    # engines' convention (the warm-up cut is applied after the signal shift).
+    # Apply the warm-up cut after scheduling orders. A signal from a warm-up
+    # bar can fill once its underlying has an evaluated bar.
+    default_underlying = codes[0] if codes else ""
+    scheduled_signals = _schedule_signals(
+        signals, data_map, default_underlying, same_day_fill
+    )
     warmup_end = evaluation_start_index(config, pd.DatetimeIndex(full_dates))
     dates = full_dates[warmup_end:]
-
-    # Index signals by date
-    signal_by_date: Dict[str, List[Dict[str, Any]]] = {}
-    for sig in signals:
-        d = sig.get("date", "")
-        signal_by_date.setdefault(d, []).append(sig)
 
     # Day-by-day simulation
     cash = float(initial_cash)
@@ -342,25 +346,9 @@ def run_options_backtest(
             ) * abs(pos.qty) * contract_multiplier
         return total
 
-    for idx, current_date in enumerate(dates):
-        full_idx = idx + warmup_end
+    for current_date in dates:
         ts = pd.Timestamp(current_date)
         date_str = str(ts.date()) if hasattr(ts, "date") else str(ts)
-        # Signals are dated the bar they were computed on and priced/filled on
-        # the next bar's close, executed end-of-day on the bar after the
-        # decision (#1293). Equity engines fill the next bar's open; the
-        # options engine deliberately fills the next close because signals are
-        # computed on end-of-day data. A signal dated the last warm-up bar
-        # fills on the first evaluated bar, matching the equity convention;
-        # only signals dated before the very first loaded bar can never fill.
-        # Set options_config.same_day_fill to price a signal on its own date.
-        if same_day_fill:
-            signal_date = date_str
-        elif full_idx > 0:
-            prev = pd.Timestamp(full_dates[full_idx - 1])
-            signal_date = str(prev.date()) if hasattr(prev, "date") else str(prev)
-        else:
-            signal_date = None
 
         # 1. Get underlying price and IV for the current day
         spot_prices: Dict[str, float] = {}
@@ -405,8 +393,9 @@ def run_options_backtest(
                     settlement = intrinsic * pos.qty * contract_multiplier
                     cash += settlement
                     pnl = (intrinsic - pos.entry_price) * pos.qty * contract_multiplier
+                    settlement_ts = _calendar_timestamp(ts, pos.calendar_tz)
                     trade_records.append({
-                        "timestamp": date_str,
+                        "timestamp": settlement_ts.date().isoformat(),
                         "code": pos.underlying_code,
                         "option_type": pos.option_type,
                         "strike": pos.strike,
@@ -419,13 +408,13 @@ def run_options_backtest(
                     })
                     positions.remove(pos)
 
-        # 3. Execute the prior bar's signals at today's prices
-        day_signals = signal_by_date.get(signal_date, []) if signal_date else []
-        for sig in day_signals:
+        # 3. Execute only when that underlying has an observed close.
+        for underlying, sig in scheduled_signals.get(ts, ()):
             action = sig.get("action", "")
             legs = sig.get("legs", [])
-            underlying = sig.get("underlying", codes[0] if codes else "")
-            calendar_tz = data_map[underlying].index.tz if underlying in data_map else None
+            calendar_tz = data_map[underlying].index.tz
+            fill_ts = _calendar_timestamp(ts, calendar_tz)
+            fill_date = fill_ts.date().isoformat()
 
             spot = spot_prices.get(underlying, 0.0)
             iv_val = ivs.get(underlying, default_iv)
@@ -440,7 +429,20 @@ def run_options_backtest(
                 qty = leg.get("qty", 1)
 
                 expiry_ts = pd.Timestamp(expiry)
-                T = max(_time_until_expiry(expiry_ts, ts, calendar_tz).days / 365.0, 0.001)
+                time_left = _time_until_expiry(expiry_ts, fill_ts, calendar_tz)
+                # A missing session can push a fill past expiry. Date-only
+                # legs can still fill and settle on their own expiry date.
+                date_only_expiry = (
+                    expiry_ts.tz is None and expiry_ts == expiry_ts.normalize()
+                )
+                after_expiry = (
+                    fill_ts.date() > expiry_ts.date()
+                    if date_only_expiry
+                    else time_left < pd.Timedelta(0)
+                )
+                if after_expiry:
+                    continue
+                T = max(time_left.days / 365.0, 0.001)
 
                 adj_iv = leg_iv(spot, strike, iv_val, iv_skew, iv_curvature)
                 opt_price = bs_price(spot, strike, T, risk_free_rate, adj_iv, leg_type)
@@ -465,7 +467,7 @@ def run_options_backtest(
                             )
                         if not affordable:
                             trade_records.append({
-                                "timestamp": date_str,
+                                "timestamp": fill_date,
                                 "code": underlying,
                                 "option_type": leg_type,
                                 "strike": strike,
@@ -474,7 +476,7 @@ def run_options_backtest(
                                 "price": round(opt_price, 4),
                                 "qty": qty,
                                 "pnl": 0.0,
-                                "entry_date": date_str,
+                                "entry_date": fill_date,
                                 "reason": "insufficient buying power",
                             })
                             continue
@@ -489,13 +491,13 @@ def run_options_backtest(
                         expiry=expiry,
                         qty=qty,
                         entry_price=opt_price,
-                        entry_date=date_str,
+                        entry_date=fill_date,
                         underlying_code=underlying,
                         calendar_tz=calendar_tz,
                     ))
 
                     trade_records.append({
-                        "timestamp": date_str,
+                        "timestamp": fill_date,
                         "code": underlying,
                         "option_type": leg_type,
                         "strike": strike,
@@ -504,7 +506,7 @@ def run_options_backtest(
                         "price": round(opt_price, 4),
                         "qty": qty,
                         "pnl": 0.0,
-                        "entry_date": date_str,
+                        "entry_date": fill_date,
                     })
 
                 elif action == "close":
@@ -536,7 +538,7 @@ def run_options_backtest(
                             cash -= abs_close * (1 + commission)
 
                         trade_records.append({
-                            "timestamp": date_str,
+                            "timestamp": fill_date,
                             "code": underlying,
                             "option_type": leg_type,
                             "strike": strike,
@@ -577,8 +579,9 @@ def run_options_backtest(
             pnl = (intrinsic - pos.entry_price) * pos.qty * contract_multiplier
 
             side = "exercise" if intrinsic > 0 else "expire"
+            settlement_ts = _calendar_timestamp(ts, pos.calendar_tz)
             trade_records.append({
-                "timestamp": date_str,
+                "timestamp": settlement_ts.date().isoformat(),
                 "code": pos.underlying_code,
                 "option_type": pos.option_type,
                 "strike": pos.strike,
@@ -701,6 +704,42 @@ def run_options_backtest(
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
+
+
+def _schedule_signals(
+    signals: List[Dict[str, Any]],
+    data_map: Dict[str, pd.DataFrame],
+    default_underlying: str,
+    same_day_fill: bool,
+) -> Dict[pd.Timestamp, List[tuple[str, Dict[str, Any]]]]:
+    """Schedule date-only signals from each underlying's observed closes.
+
+    The signal date refers to the last close on that date in the underlying's
+    local calendar. Fill at that close or the next observed close (#1293).
+    Other underlyings' bars advance portfolio marks without supplying fills.
+    """
+    fill_bars: Dict[str, Dict[str, pd.Timestamp]] = {}
+    scheduled: Dict[pd.Timestamp, List[tuple[str, Dict[str, Any]]]] = {}
+    delay = 0 if same_day_fill else 1
+    for signal in signals:
+        underlying = signal.get("underlying", default_underlying)
+        if underlying not in data_map:
+            continue
+        if underlying not in fill_bars:
+            close = data_map[underlying]["close"].dropna()
+            observed = close.index[np.isfinite(close)].sort_values()
+            last_row_by_date = {
+                ts.date().isoformat(): i for i, ts in enumerate(observed)
+            }
+            fill_bars[underlying] = {
+                day: observed[i + delay]
+                for day, i in last_row_by_date.items()
+                if i + delay < len(observed)
+            }
+        fill_bar = fill_bars[underlying].get(signal.get("date", ""))
+        if fill_bar is not None:
+            scheduled.setdefault(fill_bar, []).append((underlying, signal))
+    return scheduled
 
 
 def _find_matching_position(
