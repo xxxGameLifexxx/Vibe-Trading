@@ -71,7 +71,9 @@ class GetFundamentalsTool(BaseTool):
     description = (
         "Fetch PIT-safe fundamental fields as daily wide panels aligned by filed "
         "date. Returns {field: date x symbol records}. Unknown fields are reported "
-        "while supported fields still load. Default freq is ttm and PIT mode is on."
+        "while supported fields still load. Synthesized Q4 values and four-quarter "
+        "flow sums require matching SEC units. PIT keeps an earlier valid Q4 "
+        "estimate when a direct figure is filed later. Default freq is ttm and PIT mode is on."
     )
     parameters = {
         "type": "object",
@@ -128,7 +130,7 @@ class GetFundamentalsTool(BaseTool):
     }
     repeatable = True
 
-    @public_data_read()
+    @public_data_read(cache_revision="sec-flow-units-v1-research-alias-v1-q4-pit-v1")
     def execute(self, **kwargs: Any) -> str:
         """Validate inputs, call the loader, and return a JSON envelope.
 

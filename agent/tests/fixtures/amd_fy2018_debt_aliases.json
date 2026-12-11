@@ -1,0 +1,35 @@
+{
+  "cik": 2488,
+  "entityName": "ADVANCED MICRO DEVICES INC",
+  "facts": {
+    "us-gaap": {
+      "DebtCurrent": {
+        "label": "Debt, Current",
+        "units": {
+          "USD": [
+            {"end": "2018-12-29", "val": 136000000, "accn": "0000002488-19-000011", "fy": 2018, "fp": "FY", "form": "10-K", "filed": "2019-02-08"},
+            {"end": "2018-12-29", "val": 136000000, "accn": "0000002488-20-000008", "fy": 2019, "fp": "FY", "form": "10-K", "filed": "2020-02-04", "frame": "CY2018Q4I"}
+          ]
+        }
+      },
+      "LongTermDebt": {
+        "label": "Long-term Debt",
+        "units": {
+          "USD": [
+            {"end": "2018-12-29", "val": 1250000000, "accn": "0000002488-19-000011", "fy": 2018, "fp": "FY", "form": "10-K", "filed": "2019-02-08"},
+            {"end": "2018-12-29", "val": 1250000000, "accn": "0000002488-20-000008", "fy": 2019, "fp": "FY", "form": "10-K", "filed": "2020-02-04", "frame": "CY2018Q4I"}
+          ]
+        }
+      },
+      "LongTermDebtNoncurrent": {
+        "label": "Long-term Debt, Excluding Current Maturities",
+        "units": {
+          "USD": [
+            {"end": "2018-12-29", "val": 1114000000, "accn": "0000002488-19-000011", "fy": 2018, "fp": "FY", "form": "10-K", "filed": "2019-02-08"},
+            {"end": "2018-12-29", "val": 1114000000, "accn": "0000002488-20-000008", "fy": 2019, "fp": "FY", "form": "10-K", "filed": "2020-02-04", "frame": "CY2018Q4I"}
+          ]
+        }
+      }
+    }
+  }
+}

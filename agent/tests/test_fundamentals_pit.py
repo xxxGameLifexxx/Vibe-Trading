@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import json
 import sys
+from pathlib import Path
 from types import ModuleType
 
 import pandas as pd
 import pytest
 
-from backtest.loaders import fundamentals_loader
+from backtest.loaders import base, fundamentals_loader
 
 
 def _install_schema_stub(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,3 +368,242 @@ def test_a_partially_resolvable_batch_still_loads(
     )
     assert panel["revenue"]["AAPL"].notna().any()
     assert panel["revenue"]["600519.SH"].isna().all()
+
+
+@pytest.mark.parametrize(
+    ("use_trading_index", "warm_cache"),
+    [
+        pytest.param(False, False, id="calendar"),
+        pytest.param(True, False, id="trading-index"),
+        pytest.param(True, True, id="raw-cache"),
+    ],
+)
+def test_growth_uses_filed_history_outside_output_window(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_trading_index: bool,
+    warm_cache: bool,
+) -> None:
+    filings = [
+        ("2022", "2023-02-15"),
+        ("2023", "2024-02-21"),
+        ("2024", "2025-02-19"),
+    ]
+    _patch_sec(
+        monkeypatch,
+        {
+            "AAA": _facts(
+                {
+                    concept: [
+                        _fact_row(
+                            f"{year}-12-31",
+                            filed,
+                            value,
+                            form="10-K",
+                            start=f"{year}-01-01",
+                        )
+                        for (year, filed), value in zip(filings, values, strict=True)
+                    ]
+                    for concept, values in {
+                        "Assets": [100.0, 120.0, 150.0],
+                        "Revenues": [60.0, 80.0, 100.0],
+                        "NetIncomeLoss": [-15.0, -10.0, 5.0],
+                    }.items()
+                }
+            )
+        },
+    )
+    start, end = "2025-02-18", "2025-02-21"
+    dates = pd.date_range(start, end, freq="D")
+    target_index = dates.delete(2).rename("trade_date") if use_trading_index else dates
+    # The leap day makes 2025-02-20 minus 365 days equal the 2024-02-21
+    # filing date. The newer filing becomes the denominator on 2025-02-20.
+    expected_values = {
+        "asset_growth": [0.2, 0.5, 0.25, 0.25],
+        "revenue_growth": [1 / 3, 2 / 3, 0.25, 0.25],
+        "earnings_growth": [1 / 3, 4 / 3, 1.5, 1.5],
+        "total_assets": [120.0, 150.0, 150.0, 150.0],
+    }
+
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: warm_cache)
+    monkeypatch.setattr(base, "loader_cache_root", lambda: tmp_path)
+    if warm_cache:
+        raw_fields = ["net_income", "revenue", "total_assets"]
+        zoned_index = target_index.tz_localize("America/New_York")
+        base.loader_cache_put(
+            source="sec_fundamentals",
+            symbol="AAA",
+            timeframe="annual:pit=1",
+            start_date=start,
+            end_date=end,
+            fields=raw_fields,
+            frame=pd.DataFrame(900.0, index=zoned_index, columns=raw_fields),
+        )
+        raw = fundamentals_loader.load_fundamental_panel(
+            ["AAA"],
+            raw_fields,
+            start,
+            end,
+            freq="annual",
+            index=zoned_index,
+        )
+        assert raw["total_assets"]["AAA"].tolist() == [120.0, 150.0, 150.0]
+        assert raw["total_assets"].index.identical(zoned_index)
+        assert len(list(tmp_path.rglob("*.parquet"))) == 2
+
+    wide = fundamentals_loader.load_fundamental_panel(
+        ["AAA"],
+        list(expected_values),
+        "2024-02-16",
+        end,
+        freq="annual",
+    )
+    narrow = fundamentals_loader.load_fundamental_panel(
+        ["AAA"],
+        list(expected_values),
+        start,
+        end,
+        freq="annual",
+        index=target_index if use_trading_index else None,
+    )
+
+    for field, values in expected_values.items():
+        expected = pd.DataFrame({"AAA": values}, index=dates).reindex(target_index)
+        pd.testing.assert_frame_equal(wide[field].reindex(target_index), expected)
+        pd.testing.assert_frame_equal(narrow[field], expected)
+
+    if not use_trading_index:
+        from src.tools.get_fundamentals_tool import GetFundamentalsTool
+
+        response = json.loads(
+            GetFundamentalsTool().execute(
+                symbols=["AAA"],
+                fields=list(expected_values),
+                start=start,
+                end=end,
+                freq="annual",
+            )
+        )
+        assert response["ok"] is True
+        for field, values in expected_values.items():
+            rows = response["data"][field]
+            assert [row["date"] for row in rows] == [date.isoformat() for date in dates]
+            assert [row["AAA"] for row in rows] == pytest.approx(values)
+
+    if warm_cache:
+        # Same bounds and fields, but one additional evaluation date changes
+        # the required historical sample as well as the returned rows.
+        alternate = fundamentals_loader.load_fundamental_panel(
+            ["AAA"],
+            list(expected_values),
+            start,
+            end,
+            freq="annual",
+            index=dates,
+        )
+        for field, values in expected_values.items():
+            pd.testing.assert_frame_equal(
+                alternate[field], pd.DataFrame({"AAA": values}, index=dates)
+            )
+
+
+@pytest.mark.parametrize("entry", ["loader", "runner"])
+def test_filing_alignment_uses_local_dates_and_preserves_price_index(
+    monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    _patch_sec(
+        monkeypatch,
+        {
+            "AAA": _facts(
+                {
+                    "Assets": [
+                        _fact_row("2022-12-31", "2023-02-15", 100.0, form="10-K"),
+                        _fact_row("2023-12-31", "2024-02-21", 120.0, form="10-K"),
+                        _fact_row("2024-12-31", "2025-02-19", 150.0, form="10-K"),
+                        _fact_row("2025-12-31", "2026-02-18", 900.0, form="10-K"),
+                    ]
+                }
+            )
+        },
+    )
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: False)
+    prices = (
+        pd.to_datetime(
+            [
+                "2025-02-19 00:00",
+                "2025-02-18 23:00",
+                "2025-02-19 14:30",
+                "2025-02-19 00:00",
+                "2025-02-20 23:00",
+            ]
+        )
+        .tz_localize("America/New_York")
+        .rename("price_time")
+    )
+    fields = ["total_assets", "asset_growth"]
+    start, end = "2025-02-18", "2025-02-20"
+    if entry == "loader":
+        result = fundamentals_loader.load_fundamental_panel(
+            ["AAA"],
+            fields,
+            start,
+            end,
+            freq="annual",
+            index=prices,
+        )
+    else:
+        from backtest.runner import _inject_fundamental_panel
+
+        panel = _inject_fundamental_panel(
+            {"close": pd.DataFrame(100.0, index=prices, columns=["AAA"])},
+            symbols=["AAA"],
+            fund_columns=[f"fund:{field}" for field in fields],
+            start=start,
+            end=end,
+            freq="annual",
+        )
+        result = {field: panel[f"fund:{field}"] for field in fields}
+
+    assert result["total_assets"].index.identical(prices)
+    assert result["asset_growth"].index.identical(prices)
+    assert result["total_assets"]["AAA"].tolist() == [150.0, 120.0, 150.0, 150.0, 150.0]
+    assert result["asset_growth"]["AAA"].tolist() == pytest.approx(
+        [0.5, 0.2, 0.5, 0.5, 0.25]
+    )
+
+
+def test_growth_lag_uses_calendar_day_across_dst(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_sec(
+        monkeypatch,
+        {
+            "AAA": _facts(
+                {
+                    "Assets": [
+                        _fact_row("2022-12-31", "2023-02-15", 100.0, form="10-K"),
+                        _fact_row("2023-12-31", "2024-03-10", 120.0, form="10-K"),
+                        _fact_row("2024-12-31", "2025-02-19", 150.0, form="10-K"),
+                    ]
+                }
+            )
+        },
+    )
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: False)
+    start, end = "2025-03-09", "2025-03-10"
+    dates = pd.date_range(start, end, tz="America/New_York", name="trade_date")
+    # At New York midnight after the DST change, the elapsed-time shift lands
+    # on 2024-03-09 23:00. The daily filing cutoff belongs to 2024-03-10.
+    assert dates[-1] - pd.Timedelta(days=365) == pd.Timestamp(
+        "2024-03-09 23:00", tz="America/New_York"
+    )
+    result = fundamentals_loader.load_fundamental_panel(
+        ["AAA"],
+        ["asset_growth"],
+        start,
+        end,
+        freq="annual",
+        index=dates,
+    )["asset_growth"]
+    assert result.index.identical(dates)
+    assert result["AAA"].tolist() == pytest.approx([0.5, 0.25])
