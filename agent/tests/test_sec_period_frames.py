@@ -228,6 +228,57 @@ class TestInstantAndDurationMerge:
         assert periods[0]["Revenues"] == 400
         assert periods[0]["Assets"] == 365_000
 
+    @pytest.mark.parametrize(
+        ("revenue_filed", "assets_filed"),
+        [
+            ("2025-02-20", "2026-02-13"),
+            ("2026-02-13", "2025-02-20"),
+            ("2026-02-13", "2026-02-13"),
+        ],
+        ids=["instant-later", "duration-later", "same-date"],
+    )
+    def test_last_filed_includes_the_selected_balance_fact(
+        self, revenue_filed: str, assets_filed: str
+    ) -> None:
+        end = "2024-12-31"
+        original = {"fy": 2024, "fp": "FY", "form": "10-K", "accn": "k24"}
+        comparative_filings = {
+            "2025-02-20": {
+                "fy": 2024,
+                "fp": "FY",
+                "form": "10-K/A",
+                "accn": "k24-amended",
+            },
+            "2026-02-13": {"fy": 2025, "fp": "FY", "form": "10-K", "accn": "k25"},
+        }
+        gaap = {}
+        for concept, start, first_value, latest_value, filed in (
+            ("Revenues", "2024-01-01", 400, 450, revenue_filed),
+            ("Assets", None, 500, 550, assets_filed),
+        ):
+            rows = [
+                _row(start, end, first_value, filed="2025-02-14", **original),
+                _row(
+                    start, end, latest_value, filed=filed, **comparative_filings[filed]
+                ),
+            ]
+            gaap[concept] = {"units": {"USD": rows}}
+
+        periods = _fetch(
+            {"facts": {"us-gaap": gaap}}, statement="indicators", period="annual"
+        )
+        assert len(periods) == 1
+        period = periods[0]
+        assert period["REPORT_DATE"] == end
+        assert period["PERIOD_START"] == "2024-01-01"
+        assert period["Revenues"] == 450
+        assert period["Assets"] == 550
+        assert period["_units"] == {"Revenues": "USD", "Assets": "USD"}
+        assert period["FISCAL_YEAR"] == 2024
+        assert period["FILED"] == "2025-02-14"
+        assert period["ACCESSION"] == "k24"
+        assert period["LAST_FILED"] == "2026-02-13"
+
 
 class TestSecFilingsMetricPoints:
     """Raw metric points keep every frame but must never be ambiguous."""

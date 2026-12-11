@@ -644,17 +644,11 @@ def _synthesize_fiscal_q4(
 def _merge_sec_instants(
     frames: dict[tuple[Any, Any], dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Fold instant facts into the duration period ending on the same day.
+    """Fold instant facts into duration rows with the same report date.
 
-    ``indicators`` mixes balance-sheet concepts (instant) with income-statement
-    concepts (duration); without merging, one reporting period would come back
-    as two half-populated rows.
-
-    Args:
-        frames: All period records for the requested cadence.
-
-    Returns:
-        One record per reporting period.
+    Carry each added concept's unit and disclosure date into the result.
+    Use those dates to update ``LAST_FILED``. ``FILED`` and ``ACCESSION``
+    identify the originating duration filing.
     """
     durations = [
         record
@@ -673,8 +667,14 @@ def _merge_sec_instants(
         if instant is None:
             continue
         for concept, unit_key in instant["_units"].items():
-            record.setdefault(concept, instant[concept])
-            record["_units"].setdefault(concept, unit_key)
+            if concept in record:
+                continue
+            record[concept] = instant[concept]
+            record["_units"][concept] = unit_key
+            filed = instant["_filed"][concept]
+            record["_filed"][concept] = filed
+            if filed > (record["LAST_FILED"] or ""):
+                record["LAST_FILED"] = filed
     covered = {record["REPORT_DATE"] for record in durations}
     return durations + [
         record for end, record in instants.items() if end not in covered
