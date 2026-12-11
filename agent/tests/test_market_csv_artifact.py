@@ -14,6 +14,7 @@ import pytest
 
 from src.config.limits import TOOL_RESULT_LIMIT
 from src.tools.market_data_tool import MarketDataTool
+from src.tools.quantlib_tool import QuantlibCallTool
 import src.tools.market_data_tool as market
 
 
@@ -62,6 +63,37 @@ def test_csv_has_exact_rows_and_provenance_without_refetch(setup):
     assert out['_unresolved'] == ['BHP.AX'] and '_data_layout' in out
     original = json.loads(Path(out['_result_file']['path']).read_text())
     assert original['AAPL.US'] == payload['AAPL.US']
+
+
+@pytest.mark.parametrize(
+    "row,expected_price,sampled", [(0, 33.123456789, False), (1, 3318.0, True)]
+)
+def test_csv_pointer_keeps_sampling_from_its_own_row(
+    setup: tuple[dict, Mock, dict], row: int, expected_price: float, sampled: bool
+) -> None:
+    _, _, args = setup
+    artifact = call(args)["_csv_file"]
+    assert artifact["sampled"] is True
+    quote = {
+        "__data_ref__": {
+            "path": artifact["path"],
+            "sha256": artifact["sha256"],
+            "pointer": f"/{row}/close",
+        }
+    }
+    tool = QuantlibCallTool(roots=FileRoots.from_config(get_env_config().api))
+    result = json.loads(
+        tool.execute(
+            action="call",
+            module="options",
+            function="bs_price",
+            kwargs={"S": quote, "K": 90, "T": 0, "r": 0.05, "sigma": 0.2},
+            run_dir=args["run_dir"],
+        )
+    )
+    assert result["ok"] is True, result
+    assert result["result"] == pytest.approx(expected_price)
+    assert result["input_sources"][0]["sampled"] is sampled, result
 
 
 def test_explicit_opt_out_does_not_create_csv(setup):

@@ -79,11 +79,15 @@ def resolve_data_refs(value: Any, run_dir: str | None, sources: list[dict], *, r
     digest = hashlib.sha256(raw).hexdigest()
     if ref.get("sha256") and ref["sha256"] != digest:
         raise ValueError("Data file changed since the supplied sha256; read the current result")
+    csv_flags = None
     if path.suffix.lower() == ".json":
         data = json.loads(raw)
     elif path.suffix.lower() == ".csv":
         import io
-        data = pd.read_csv(io.BytesIO(raw)).to_dict(orient="records")
+
+        frame = pd.read_csv(io.BytesIO(raw))
+        csv_flags = frame.get("sampled")
+        data = frame.to_dict(orient="records")
     else:
         raise ValueError("Data references support JSON and CSV only")
     provenance = data.get("_provenance") if isinstance(data, dict) else None
@@ -91,6 +95,12 @@ def resolve_data_refs(value: Any, run_dir: str | None, sources: list[dict], *, r
     data, sampled = resolve_json_pointer(data, pointer)
     if isinstance(data, dict) and sampled and isinstance(data.get("data"), list):
         data = data["data"]
+    if csv_flags is not None:
+        if pointer:
+            # The CSV root is a row list, so pointer resolution validated this index.
+            row = int(pointer.split("/", 2)[1])
+            csv_flags = csv_flags.iloc[row : row + 1]
+        sampled |= any(str(flag).strip().casefold() == "true" for flag in csv_flags)
     basis = {"path": str(path), "sha256": digest, "pointer": pointer,
              "column": ref.get("column"), "transform": ref.get("transform", "none"),
              "sampled": sampled}
