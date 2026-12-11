@@ -271,13 +271,14 @@ class BacktestConfigSchema(BaseModel):
                 "rebalance_mask requires position_adjustment='rebalance'"
             )
         start, end = pd.Timestamp(self.start_date), pd.Timestamp(self.end_date)
-        if (start.tz is None) != (end.tz is None):
-            date_bound = self.start_date if start.tz is None else self.end_date
-            if self.frozen_data_manifest and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_bound):
-                # A calendar date is relative to the frozen frame's source timezone,
-                # which is not necessarily the UTC offset on the exact timestamp.
-                # The frozen loader slices in that calendar and rejects empty windows.
+        if self.frozen_data_manifest:
+            start_is_date = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", self.start_date))
+            end_is_date = bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", self.end_date))
+            if start_is_date != end_is_date:
+                # The date spans a whole day in each source calendar. Its
+                # relation to an execution instant is known only when slicing.
                 return self
+        if (start.tz is None) != (end.tz is None):
             raise ValueError("start_date and end_date must both have timezones when using timed bounds")
         if start > end:
             raise ValueError(
@@ -2153,6 +2154,7 @@ def fetch_data_map(config: dict, *, roots: FileRoots) -> DataFetchResult:
             _AutoLoader(
                 frames, name="local", benchmark_input=reference,
                 calendar_timezone_groups=manifest.get("calendar_timezone_groups"),
+                mixed_execution_clock=manifest.get("execution_clock") is not None,
             ),
             manifest.get("sources", [config.get("source", "auto")]), manifest.get("caliber_warning"),
         )
@@ -2361,6 +2363,7 @@ class _AutoLoader:
         *,
         benchmark_input: "FrozenBenchmarkInput | None" = None,
         calendar_timezone_groups: dict | None = None,
+        mixed_execution_clock: bool = False,
     ) -> None:
         """Wrap a fetched snapshot.
 
@@ -2372,11 +2375,13 @@ class _AutoLoader:
                 ``name``: a bare snapshot does not stand for any one source.
             benchmark_input: Optional separate reference, never returned by fetch.
             calendar_timezone_groups: Original timezone equality groups for a frozen snapshot.
+            mixed_execution_clock: Frozen study bounds and reference use verified UTC labels.
         """
         self._data = data_map
         self._inner = inner
         self.benchmark_input = benchmark_input
         self.calendar_timezone_groups = calendar_timezone_groups
+        self.mixed_execution_clock = mixed_execution_clock
         if name is not None:
             self.name = name
 

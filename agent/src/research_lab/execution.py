@@ -15,9 +15,11 @@ from typing import Any
 
 import pandas as pd
 
+from backtest.bar_clock import MixedBarClock, utc_bar_opens
 from backtest.frozen import (
     BENCHMARK_PRICE_ARTIFACT,
     BENCHMARK_PRICE_FILENAME,
+    benchmark_provenance,
     calendar_timezone,
     frozen_benchmark_entry,
     read_benchmark_prices,
@@ -109,6 +111,7 @@ def freeze_run(
     wanted = [symbol.removeprefix("local:") for symbol in config["codes"]]
     if not wanted or len(wanted) != len(set(wanted)):
         raise ValueError("source run must declare distinct instrument codes")
+    clock = MixedBarClock.read(card.get("execution_clock"), wanted, require_symbols=True)
     groups = validate_calendar_groups(card.get("calendar_timezone_groups"), wanted)
     unsupported = card.get("unsupported_calendar_timezones", [])
     if not isinstance(unsupported, list) or any(not isinstance(path, str) for path in unsupported):
@@ -135,7 +138,11 @@ def freeze_run(
         if not isinstance(frame.index, pd.DatetimeIndex) or not frame.index.is_unique:
             raise ValueError(f"price snapshot has an invalid calendar: {symbol}")
         frame = frame.sort_index()
-        if calendar is None:
+        if clock:
+            if symbol in clock.symbols:
+                instants = utc_bar_opens(frame.index, clock.zones[symbol])
+                calendar = instants if calendar is None else calendar.union(instants)
+        elif calendar is None:
             calendar = frame.index
         else:
             # Match the engine's union policy: shared zones stay local; mixed
@@ -171,6 +178,8 @@ def freeze_run(
         "strategy_sha256": strategy_hash,
         "config_sha256": config_hash,
     }
+    if clock:
+        manifest["execution_clock"] = clock.metadata()
     if groups is not None:
         manifest["calendar_timezone_groups"] = {code: groups[code] for code in wanted}
     if "benchmark_input" in card:
@@ -193,6 +202,7 @@ def freeze_run(
             "path": BENCHMARK_PRICE_FILENAME,
             "sha256": entry["sha256"],
             "rows": len(prices),
+            **benchmark_provenance(reference),
         }
         if reference.get("timezone") is not None:
             manifest["benchmark_input"]["timezone"] = reference["timezone"]
@@ -235,11 +245,11 @@ def freeze_run(
 
 
 def _snapshot_price_entries(manifest: dict):
-    for entry in manifest["frames"].values():
-        yield entry, False
+    for code, entry in manifest["frames"].items():
+        yield entry, code
     reference = frozen_benchmark_entry(manifest)
     if reference is not None:
-        yield reference, True
+        yield reference, None
 
 
 def trial(study: Path, name: str, config: dict, manifest: Path, *, parameters: dict | None = None) -> dict:
@@ -263,7 +273,27 @@ def trial(study: Path, name: str, config: dict, manifest: Path, *, parameters: d
     parent_hash = hashlib.sha256(parent_bytes).hexdigest()
     parent_snapshot = json.loads(parent_bytes)
     frozen = json.loads(parent_bytes)
-    for entry, is_benchmark in _snapshot_price_entries(frozen):
+    clock = MixedBarClock.read(frozen.get("execution_clock"), frozen["frames"])
+    if clock and set(settings["codes"]) != frozen["frames"].keys():
+        # The trial can explicitly select fewer instruments. Only inputs
+        # actually supplied to its strategy need a physically clipped file.
+        selected = set(settings["codes"])
+        missing = selected - frozen["frames"].keys()
+        if missing:
+            raise ValueError(f"frozen snapshot has no data for {sorted(missing)}")
+        frozen["frames"] = {code: entry for code, entry in frozen["frames"].items() if code in selected}
+        if "calendar_timezone_groups" in frozen:
+            groups = validate_calendar_groups(frozen["calendar_timezone_groups"], selected)
+            frozen["calendar_timezone_groups"] = {code: groups[code] for code in selected}
+        # A candidate may choose only formerly strategy-only inputs. Its own
+        # actual signal membership is recorded by the child engine.
+        clock = MixedBarClock(
+            tuple(code for code in clock.symbols if code in selected),
+            {code: zone for code, zone in clock.zones.items() if code in selected},
+        )
+        frozen["execution_clock"] = clock.metadata()
+    for entry, code in _snapshot_price_entries(frozen):
+        is_benchmark = code is None
         source = manifest.parent / entry["path"]
         target = local_snapshot / entry["path"]
         raw = read_frozen_input(manifest.parent, entry, "benchmark" if is_benchmark else "portfolio")
@@ -271,7 +301,10 @@ def trial(study: Path, name: str, config: dict, manifest: Path, *, parameters: d
             frame = read_benchmark_prices(raw, entry.get("timezone"))
         else:
             frame = read_calendar_csv(raw, calendar_timezone(entry))
-        visible = slice_calendar(frame, settings["start_date"], settings["end_date"])
+        visible = slice_calendar(
+            frame, settings["start_date"], settings["end_date"], clock=clock, code=code,
+            benchmark_zone=entry.get("source_timezone") if is_benchmark else None,
+        )
         if len(visible) == len(frame):
             try:
                 os.link(source, target)

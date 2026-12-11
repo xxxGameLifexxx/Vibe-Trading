@@ -255,6 +255,10 @@ You can also choose a source explicitly. For example, installing `vibe-trading-a
 
 Yahoo `4H`/`4h` requests aggregate hourly OHLCV into four-hour bars aligned to UTC midnight. Partial buckets are retained; empty buckets are omitted.
 
+When symbols have different verified intraday bar-open clocks, execution and portfolio outputs share one UTC calendar. Strategy inputs and exported OHLCV keep their original provider labels. The run card records how each source clock maps onto UTC.
+
+When an intraday backtest and its external benchmark have known bar-open clocks, they compare prices at the same instants. Automatic four-hour backtests served by Yahoo also group the external yfinance benchmark's hourly prices into Yahoo's UTC buckets. The run card records the benchmark adapter and the clocks used in the comparison.
+
 ## 🔩 Detailed Capabilities
 
 ### Market research

@@ -8,11 +8,12 @@ import hashlib
 import io
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
 
+from backtest.bar_clock import MixedBarClock
 from backtest.loaders.base import validate_ohlc
 
 BENCHMARK_PRICE_FILENAME = "benchmark_prices.csv"
@@ -23,6 +24,7 @@ BENCHMARK_PRICE_ARTIFACT = f"artifacts/{BENCHMARK_PRICE_FILENAME}"
 class FrozenBenchmarkInput:
     ticker: str
     prices: pd.DataFrame
+    provenance: dict[str, str] = field(default_factory=dict)
 
 
 def read_frozen_input(snapshot: Path, entry: dict, label: str) -> bytes:
@@ -190,17 +192,25 @@ def calendar_timezone(entry: dict, key: str = "timezone") -> str | None:
     return value
 
 
-def slice_calendar(frame: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+def slice_calendar(
+    frame: pd.DataFrame, start: str, end: str, *,
+    clock: MixedBarClock | None = None, code: str | None = None, benchmark_zone: str | None = None,
+) -> pd.DataFrame:
     """Apply bounds separately so offset-bearing endpoints can cross DST.
 
     Args:
         frame: Frame indexed by calendar timestamps.
         start: Inclusive lower bound.
         end: Inclusive upper bound.
+        clock: Verified mixed execution clock when clipping source rows by instant.
+        code: Strategy input symbol, or None for the aligned external reference.
+        benchmark_zone: Original reference timezone for date-only source bounds.
 
     Returns:
         The frame restricted to the requested calendar window.
     """
+    if clock:
+        return clock.slice(frame, code, start, end, benchmark_zone=benchmark_zone)
     return frame.loc[start:].loc[:end]
 
 
@@ -242,6 +252,23 @@ def frozen_benchmark_entry(manifest: dict) -> dict | None:
     return entry
 
 
+def benchmark_provenance(entry: dict) -> dict[str, str]:
+    """Keep optional adapter and bar-clock evidence with a frozen reference."""
+    fields = (
+        "source",
+        "source_timezone",
+        "timestamp_basis",
+        "evaluation_timezone",
+        "aggregation_input_interval",
+    )
+    metadata = {}
+    for key in fields:
+        value = entry.get(key)
+        if isinstance(value, str) and value:
+            metadata[key] = value
+    return metadata
+
+
 def load_frozen_benchmark(manifest_path: str, manifest: dict, config: dict) -> FrozenBenchmarkInput | None:
     """Read a reference separately from the strategy's instruments and calendar."""
     entry = frozen_benchmark_entry(manifest)
@@ -253,8 +280,11 @@ def load_frozen_benchmark(manifest_path: str, manifest: dict, config: dict) -> F
     if requested and requested not in ("auto", ticker):
         raise ValueError("frozen benchmark differs from the requested ticker")
     prices = read_benchmark_prices(raw, entry.get("timezone"))
-    visible = slice_calendar(prices, config["start_date"], config["end_date"]).copy()
-    return FrozenBenchmarkInput(ticker, visible)
+    clock = MixedBarClock.read(manifest.get("execution_clock"), manifest.get("frames", {}))
+    visible = slice_calendar(
+        prices, config["start_date"], config["end_date"], clock=clock, benchmark_zone=entry.get("source_timezone"),
+    ).copy()
+    return FrozenBenchmarkInput(ticker, visible, benchmark_provenance(entry))
 
 
 def load_frozen_frames(manifest_path: str, config: dict, *, roots: FileRoots) -> tuple[dict, dict]:
@@ -280,6 +310,7 @@ def load_frozen_frames(manifest_path: str, config: dict, *, roots: FileRoots) ->
     if manifest.get("interval") != config.get("interval", "1D"):
         raise ValueError("frozen data interval differs from the requested interval")
     frames = {}
+    clock = MixedBarClock.read(manifest.get("execution_clock"), manifest.get("frames", {}))
     for code in config["codes"]:
         code = code.removeprefix("local:")
         entry = manifest.get("frames", {}).get(code)
@@ -290,12 +321,14 @@ def load_frozen_frames(manifest_path: str, config: dict, *, roots: FileRoots) ->
         if not isinstance(frame.index, pd.DatetimeIndex) or not frame.index.is_unique:
             raise ValueError(f"frozen input needs distinct dated bars: {code}")
         frame = frame.sort_index()
-        frame = slice_calendar(frame, config["start_date"], config["end_date"]).copy()
+        frame = slice_calendar(frame, config["start_date"], config["end_date"], clock=clock, code=code).copy()
         if frame.empty:
             raise ValueError(f"frozen input has no bars in the requested window: {code}")
         if not {"open", "high", "low", "close"}.issubset(frame.columns):
             raise ValueError(f"frozen input lacks OHLC fields: {code}")
         validate_ohlc(frame, strategy="raise", allow_nonpositive_prices=config.get("allow_nonpositive_prices", False))
         frame.attrs.update(entry.get("attrs", {}))
+        if clock and code in clock.zones:
+            frame.attrs.update(timezone=clock.zones[code], timestamp_basis="bar_open")
         frames[code] = frame
     return frames, manifest

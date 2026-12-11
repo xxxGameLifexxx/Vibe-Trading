@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from backtest.bar_clock import MixedBarClock
 from backtest.constraints import apply_constraints_frame, load_constraints
 from backtest.loaders.base import ohlc_price_policy
 from backtest.loaders.rsshub_events import (
@@ -40,6 +41,7 @@ from backtest.loaders.tushare_fundamentals import (
     enrich_price_frames_with_fundamentals,
 )
 from backtest.metrics import (
+    _normalize_interval,
     bar_returns,
     by_exit_reason_stats,
     by_symbol_stats,
@@ -1054,8 +1056,20 @@ class BaseEngine(ABC):
         from backtest.frozen import calendar_timezone_groups, validate_calendar_groups
         groups = validate_calendar_groups(getattr(loader, "calendar_timezone_groups", None), data_map)
         saved_groups = groups if groups is not None else calendar_timezone_groups(data_map)
+        # A frozen parameter trial can emit a different symbol subset. Its
+        # study bounds and saved benchmark still use the source execution UTC.
+        # Older frozen runs have only the original raw-label calendar.
+        frozen_utc = getattr(loader, "mixed_execution_clock", False)
+        clock = None
+        if frozen_utc or not config.get("frozen_data_manifest"):
+            clock = MixedBarClock.from_frames(
+                data_map, valid_codes, _normalize_interval(interval), frozen_utc=frozen_utc
+            )
+        execution_map, execution_signals = (
+            clock.execution_views(data_map, signal_map) if clock else (data_map, signal_map)
+        )
         dates, close_df, close_val_df, target_pos, ret_df = _align(
-            data_map, signal_map, valid_codes, optimizer=opt_fn, calendar_groups=groups,
+            execution_map, execution_signals, valid_codes, optimizer=opt_fn, calendar_groups=groups,
         )
 
         # Sync codes after _align may have dropped all-NaN symbols
@@ -1066,7 +1080,12 @@ class BaseEngine(ABC):
         # bar already carries an indicator that saw its full lookback; from here
         # on the warm-up bars simply do not exist, so no trade, no equity point,
         # no benchmark return and no metric can come from them.
-        warmup_end = evaluation_start_index(config, dates)
+        evaluation = config
+        if clock and config.get("evaluation_start_date"):
+            start = pd.Timestamp(config["evaluation_start_date"])
+            if start.tz is not None:
+                evaluation = {**config, "evaluation_start_date": start.tz_convert("UTC").tz_localize(None)}
+        warmup_end = evaluation_start_index(evaluation, dates)
         if warmup_end:
             dates = dates[warmup_end:]
             close_df = close_df.iloc[warmup_end:]
@@ -1075,7 +1094,7 @@ class BaseEngine(ABC):
             ret_df = ret_df.iloc[warmup_end:]
 
         # 4. Bar-by-bar execution
-        self._execute_bars(dates, data_map, close_df, target_pos, valid_codes, close_val_df=close_val_df)
+        self._execute_bars(dates, execution_map, close_df, target_pos, valid_codes, close_val_df=close_val_df)
         actual_pos = self._actual_positions_frame(valid_codes)
 
         # 5. Build output series
@@ -1086,7 +1105,7 @@ class BaseEngine(ABC):
         # ret_df runs from each bar's previous close, so its first evaluated row
         # starts at the last warm-up close. The basket instead buys each symbol
         # at its first traded open in the window, as the strategy can.
-        basket_ret = _basket_entry_returns(close_df, data_map, list(ret_df.columns))
+        basket_ret = _basket_entry_returns(close_df, execution_map, list(ret_df.columns))
         bench_ret = basket_ret.mean(axis=1) if basket_ret.shape[1] > 0 else pd.Series(0.0, index=dates)
         from backtest.benchmark import benchmark_from_prices, default_benchmark, resolve_benchmark
 
@@ -1106,10 +1125,29 @@ class BaseEngine(ABC):
             ticker = reference.ticker if reference is not None else default_benchmark(basket_codes, source)
         benchmark_to_save = None
         reason = "no default benchmark for the evaluated symbols" if requested == "auto" else "no benchmark requested"
-        if ticker:
+        if ticker and frozen and clock and reference is None:
+            # The baseline measured the basket. A strategy input with the same
+            # ticker cannot replace a missing external price snapshot.
+            reason = "the mixed-clock snapshot contains no verified external benchmark"
+        elif ticker:
+            unverified_clock = False
             if reference is not None:
-                result = benchmark_from_prices(reference.ticker, reference.prices)
+                result = benchmark_from_prices(
+                    reference.ticker, reference.prices, provenance=reference.provenance
+                )
             else:
+                aggregate_four_hours_in_utc = (
+                    not frozen
+                    and source == "auto"
+                    and _normalize_interval(interval) == "4H"
+                    and config.get("_run_card_effective_sources") == ["yahoo"]
+                    and all(
+                        data_map[code].index.tz is None
+                        and data_map[code].attrs.get("timezone") == "UTC"
+                        and data_map[code].attrs.get("timestamp_basis") == "bar_open"
+                        for code in basket_codes
+                    )
+                )
                 # The benchmark may fetch bars after the strategy's loader scope has ended.
                 with ohlc_price_policy(config.get("allow_nonpositive_prices") is True):
                     result = resolve_benchmark(
@@ -1120,7 +1158,15 @@ class BaseEngine(ABC):
                         end_date=config.get("end_date", ""),
                         interval=interval,
                         loader=loader if source != "auto" or frozen else None,
+                        aggregate_four_hours_in_utc=aggregate_four_hours_in_utc,
                     )
+                if result is not None:
+                    result = result.on_evaluation_clock(
+                        dates, (execution_map[code] for code in basket_codes), interval
+                    )
+                    if clock and (result is None or result.provenance.get("evaluation_timezone") != "UTC"):
+                        unverified_clock = True
+                        result = None
             external_equity = result.normalized_equity_over(dates) if result is not None else None
             if result is not None and external_equity is not None:
                 bench_ret = result.returns_over(dates)
@@ -1133,6 +1179,8 @@ class BaseEngine(ABC):
                     benchmark_to_save = result
             elif reference is not None:
                 raise ValueError(f"frozen benchmark {ticker!r} lacks usable prices in the evaluation window")
+            elif unverified_clock:
+                reason = f"benchmark {ticker!r} has no verified bar-open instants on the UTC execution calendar"
             else:
                 reason = f"benchmark {ticker!r} could not be resolved over the evaluation window"
         benchmark_warning = (
@@ -1284,7 +1332,11 @@ class BaseEngine(ABC):
 
             prices = benchmark_to_save.input_prices()
             write_benchmark_prices(run_dir / BENCHMARK_PRICE_ARTIFACT, prices)
-            benchmark_input = {"ticker": benchmark_to_save.ticker, "path": BENCHMARK_PRICE_ARTIFACT}
+            benchmark_input = {
+                "ticker": benchmark_to_save.ticker,
+                "path": BENCHMARK_PRICE_ARTIFACT,
+                **benchmark_to_save.provenance,
+            }
             if prices.index.tz is not None:
                 benchmark_input["timezone"] = str(prices.index.tz)
 
@@ -1326,6 +1378,7 @@ class BaseEngine(ABC):
                 path for path, zone in serialized_zones.items() if zone is None
             ],
             calendar_timezone_groups=saved_groups,
+            execution_clock=clock.metadata() if clock else None,
             tool_traces=[
                 {
                     "tool": "backtest",

@@ -264,6 +264,10 @@ class DataLoader:
                     ),
                 )
                 if df is not None and not df.empty:
+                    if _is_intraday_interval(interval):
+                        # Old cache entries predate the metadata but have the
+                        # same UTC bar-open labels produced by _rows_to_frame.
+                        df.attrs.update(timezone="UTC", timestamp_basis="bar_open")
                     # Aggregate after cache retrieval so older cached hourly
                     # bars also honor 4H requests. Match yfinance's binning.
                     if str(interval).strip().upper() == "4H":

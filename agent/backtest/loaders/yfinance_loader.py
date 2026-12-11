@@ -49,6 +49,7 @@ _INTERVAL_MAP = {
     "15m": "15m",
     "30m": "30m",
 }
+_INTRADAY_INTERVALS = {"1m", "5m", "15m", "30m", "1H", "1h", "4H", "4h"}
 
 
 def _to_yfinance_symbol(code: str) -> str:
@@ -251,7 +252,7 @@ def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFra
     if source_timezone:
         normalized.attrs["timezone"] = source_timezone
     normalized.attrs["timestamp_basis"] = (
-        "bar_open" if requested_interval in {"1m", "5m", "15m", "30m", "1H", "1h", "4H", "4h"} else "session_date"
+        "bar_open" if requested_interval in _INTRADAY_INTERVALS else "session_date"
     )
     return normalized
 
@@ -311,6 +312,11 @@ class DataLoader:
         validate_date_range(start_date, end_date)
 
         requested_interval = str(interval or "1D").strip()
+        # A legacy naive yfinance index does not say which zone was removed.
+        # Refresh those intraday entries without invalidating daily caches.
+        source_revision = (
+            "intraday-clock-v1" if requested_interval in _INTRADAY_INTERVALS else None
+        )
         yf_interval = _to_yfinance_interval(requested_interval)
         yf_end_date = _to_yfinance_exclusive_end(end_date)
 
@@ -332,6 +338,7 @@ class DataLoader:
                 start_date=start_date,
                 end_date=end_date,
                 fields=None,
+                source_revision=source_revision,
             )
             if cached is not None:
                 for original_code in symbol_groups[symbol]:
@@ -378,6 +385,7 @@ class DataLoader:
                     end_date=end_date,
                     fields=None,
                     frame=normalized,
+                    source_revision=source_revision,
                 )
                 for original_code in symbol_groups[symbol]:
                     results[original_code] = normalized.copy()

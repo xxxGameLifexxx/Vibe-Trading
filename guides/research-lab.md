@@ -25,6 +25,33 @@ not contain enough matching benchmark bars. Older runs without the reference fil
 locally, but cannot verify the original external benchmark. Rerun the baseline
 to capture it. The cost report records the benchmark used by each trial.
 
+When the baseline verifies a shared intraday bar-open clock, the saved
+benchmark prices use the strategy's evaluation labels. The run card and frozen
+input record the serving adapter, its original timezone, and the evaluation
+timezone. A clipped trial uses the same labeled prices within its own window.
+A fresh backtest captures this evidence for older runs that lack it.
+
+A portfolio with different verified intraday bar-open clocks executes and saves
+fills, positions, and equity on offset-free UTC labels. Its strategy sees each
+provider's original labels, including in frozen trials. The run card's
+`execution_clock` records the execution symbols and the timezone of each
+identified bar-open input. Research Lab interprets timed trial bounds on
+that execution clock and preserves explicit offsets. Use explicit offsets on
+both timed endpoints, or use offset-free UTC for both. Date-only bounds apply
+to each input's native calendar. A strategy-only input without a known
+bar-open timezone requires date-only bounds. The saved reference uses its
+original source timezone when interpreting a date-only bound. An external reference without
+verified instants on the mixed clock uses the equal-weight portfolio benchmark.
+Four-hour provider buckets retain their original starts and durations. Aligning
+their labels does not synchronize the closes of overlapping buckets. A missing
+bar cannot execute a strategy rebalance. The engine's existing terminal
+liquidation policy can still close a position at its last carried mark.
+
+For automatic four-hour backtests served by Yahoo, the baseline groups the
+external yfinance reference's hourly prices on the UTC strategy grid. The
+benchmark input records the hourly aggregation source interval. Frozen trials
+reuse the saved four-hour reference prices.
+
 ```bash
 vibe-trading research-lab costs RUN_ID --fee-multipliers 1 2 3 --slippage-bps 0 5 --json
 ```
