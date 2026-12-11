@@ -155,30 +155,31 @@ class ToolExecution:
                     tool_calls.insert(index, tool_calls.pop(later))
                     break
 
-        # Each resolver commits its identity before the next tool segment.
-        if len(tool_calls) > 1 and any(tc.name == "search_symbol" for tc in tool_calls):
-            compact_requested, focus_topic = False, ""
-            for is_resolver, group in groupby(tool_calls, key=lambda tc: tc.name == "search_symbol"):
-                parts = ([tc] for tc in group) if is_resolver else (list(group),)
-                for part in parts:
-                    compact, focus = self.process(part, context, messages, trace, iteration)
-                    compact_requested |= compact
-                    focus_topic = focus or focus_topic
-            return compact_requested, focus_topic
-
-        # Do not pull an implicit prerequisite ahead of a prior mutation.
-        for index, tc in enumerate(tool_calls):
-            if self._identity_dependency_query(tc) is not None and any(
-                not self.replay._is_tool_readonly(previous.name) for previous in tool_calls[:index]
-            ):
-                compact_a, focus_a = self.process(
-                    tool_calls[:index], context, messages, trace, iteration,
+        # Resolve identity and apply each mutation's result before planning later calls.
+        compact_requested, focus_topic = False, ""
+        for batch_reads, group in groupby(
+            tool_calls,
+            key=lambda tc: tc.name != "search_symbol"
+            and self.replay._is_tool_readonly(tc.name),
+        ):
+            segments = (list(group),) if batch_reads else ([tc] for tc in group)
+            for segment in segments:
+                compact, focus = self._process_segment(
+                    segment, context, messages, trace, iteration
                 )
-                compact_b, focus_b = self.process(
-                    tool_calls[index:], context, messages, trace, iteration,
-                )
-                return compact_a or compact_b, focus_b or focus_a
+                compact_requested |= compact
+                focus_topic = focus or focus_topic
+        return compact_requested, focus_topic
 
+    def _process_segment(
+        self,
+        tool_calls: list,
+        context: ContextBuilder,
+        messages: list,
+        trace: Any,
+        iteration: int,
+    ) -> tuple[bool, str]:
+        """Plan and run adjacent reads or a single mutation or resolver."""
         dependency_results = self._prepare_identity_dependencies(
             tool_calls, context, trace, iteration,
         )
