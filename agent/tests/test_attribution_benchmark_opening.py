@@ -97,6 +97,18 @@ def test_factor_attribution_uses_the_saved_opening_benchmark_return(
     rolling, *_ = np.linalg.lstsq(design[:60], portfolio_returns[:60], rcond=None)
     assert factor["rolling"][0]["beta"] == pytest.approx(rolling[0])
 
+    if benchmark is not None:
+        benchmark_return = closes[-1] / opens[warmup] - 1.0
+        assert payload["brinson"]["mode"] == "asset_class"
+        assert payload["brinson"]["benchmark_return"] == pytest.approx(benchmark_return)
+
+        # A missing per-symbol price artifact uses the invested/cash fallback.
+        # It must still use the same observed external benchmark.
+        (root / "artifacts/ohlcv_ASSET.US.csv").unlink()
+        fallback = _build_attribution_payload(root)["brinson"]
+        assert fallback["mode"] == "invested_cash"
+        assert fallback["benchmark_return"] == pytest.approx(benchmark_return)
+
 
 @pytest.mark.parametrize("active_return", [None, np.nan], ids=["missing", "invalid"])
 def test_legacy_attribution_without_an_opening_return_keeps_the_first_close(
@@ -114,7 +126,11 @@ def test_legacy_attribution_without_an_opening_return_keeps_the_first_close(
     if active_return is not None:
         frame["active_ret"] = [active_return, *([0.0] * 11)]
     frame.to_csv(artifacts / "equity.csv", index=False)
+    (tmp_path / "config.json").write_text(json.dumps({"benchmark": "REF.US"}))
+    (artifacts / "positions.csv").write_text("timestamp,ASSET.US\n2026-01-20,0.5\n")
 
-    points = _build_attribution_payload(tmp_path)["factor"]["cumulative"]
+    payload = _build_attribution_payload(tmp_path)
+    points = payload["factor"]["cumulative"]
     assert points[0]["benchmark"] == 0.0
     assert points[-1]["benchmark"] == pytest.approx(121 / 110 - 1)
+    assert payload["brinson"]["benchmark_return"] == pytest.approx(121 / 110 - 1)

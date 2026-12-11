@@ -589,6 +589,8 @@ def _attribution_brinson_section(
     benchmark_equity_state: str,
     benchmark_equity: Optional[List[float]],
     notes: List[str],
+    *,
+    benchmark_opening_return: float,
 ) -> Optional[Dict[str, Any]]:
     """Build the Brinson-Fachler section in symbol, asset_class, or fallback mode.
 
@@ -600,6 +602,8 @@ def _attribution_brinson_section(
         benchmark_equity_state: ``"ok"``, ``"missing"``, or ``"non_finite"``.
         benchmark_equity: Finite benchmark equity values when state is ``"ok"``.
         notes: Note accumulator; skip reasons are appended here.
+        benchmark_opening_return: Return on the first evaluated bar, or zero
+            when the run did not record it.
 
     Returns:
         The Brinson section dict, or ``None`` with an explanatory note.
@@ -614,8 +618,14 @@ def _attribution_brinson_section(
     if benchmark_ticker is None:
         return _attribution_brinson_symbol_mode(run_dir, codes, weights, notes)
     return _attribution_brinson_asset_class_mode(
-        run_dir, benchmark_ticker, weights, portfolio_returns,
-        benchmark_equity_state, benchmark_equity, notes,
+        run_dir,
+        benchmark_ticker,
+        weights,
+        portfolio_returns,
+        benchmark_equity_state,
+        benchmark_equity,
+        notes,
+        benchmark_opening_return=benchmark_opening_return,
     )
 
 
@@ -670,13 +680,15 @@ def _attribution_brinson_asset_class_mode(
     benchmark_equity_state: str,
     benchmark_equity: Optional[List[float]],
     notes: List[str],
+    *,
+    benchmark_opening_return: float = 0.0,
 ) -> Optional[Dict[str, Any]]:
     """Asset-class Brinson against an explicit benchmark.
 
-    Symbols are grouped by asset class; the benchmark is 100% in the benchmark
-    ticker's own class, whose return is the cumulative ``benchmark_equity``
-    return. Degrades to an invested/cash decomposition when class returns
-    cannot be resolved.
+    Symbols are grouped by asset class. The benchmark is 100% in its ticker's
+    own class and its return uses the recorded equity marks and opening return.
+    Degrades to an invested/cash decomposition when class returns cannot be
+    resolved.
     """
     from backtest.engines._market_hooks import _detect_market
 
@@ -689,7 +701,10 @@ def _attribution_brinson_asset_class_mode(
     if benchmark_equity[0] <= 0.0:
         notes.append("brinson attribution skipped: benchmark_equity starts at a non-positive value")
         return None
-    benchmark_cumulative = benchmark_equity[-1] / benchmark_equity[0] - 1.0
+    # The first persisted mark is after the opening bar. Include that bar's
+    # return so the decomposition uses the same window as the backtest.
+    benchmark_growth = benchmark_equity[-1] / benchmark_equity[0]
+    benchmark_cumulative = (1.0 + benchmark_opening_return) * benchmark_growth - 1.0
     benchmark_class = str(_detect_market(benchmark_ticker))
 
     class_weights: Dict[str, float] = {}
@@ -883,5 +898,6 @@ def _build_attribution_payload(run_dir: Path) -> Dict[str, Any]:
         benchmark_state,
         benchmark_equity,
         notes,
+        benchmark_opening_return=opening_return,
     )
     return payload
