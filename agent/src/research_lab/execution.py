@@ -18,6 +18,7 @@ import pandas as pd
 from backtest.frozen import (
     BENCHMARK_PRICE_ARTIFACT,
     BENCHMARK_PRICE_FILENAME,
+    benchmark_provenance,
     calendar_timezone,
     frozen_benchmark_entry,
     read_benchmark_prices,
@@ -193,6 +194,7 @@ def freeze_run(
             "path": BENCHMARK_PRICE_FILENAME,
             "sha256": entry["sha256"],
             "rows": len(prices),
+            **benchmark_provenance(reference),
         }
         if reference.get("timezone") is not None:
             manifest["benchmark_input"]["timezone"] = reference["timezone"]

@@ -40,6 +40,7 @@ from backtest.loaders.tushare_fundamentals import (
     enrich_price_frames_with_fundamentals,
 )
 from backtest.metrics import (
+    _normalize_interval,
     bar_returns,
     by_exit_reason_stats,
     by_symbol_stats,
@@ -1108,8 +1109,22 @@ class BaseEngine(ABC):
         reason = "no default benchmark for the evaluated symbols" if requested == "auto" else "no benchmark requested"
         if ticker:
             if reference is not None:
-                result = benchmark_from_prices(reference.ticker, reference.prices)
+                result = benchmark_from_prices(
+                    reference.ticker, reference.prices, provenance=reference.provenance
+                )
             else:
+                aggregate_four_hours_in_utc = (
+                    not frozen
+                    and source == "auto"
+                    and _normalize_interval(interval) == "4H"
+                    and config.get("_run_card_effective_sources") == ["yahoo"]
+                    and all(
+                        data_map[code].index.tz is None
+                        and data_map[code].attrs.get("timezone") == "UTC"
+                        and data_map[code].attrs.get("timestamp_basis") == "bar_open"
+                        for code in basket_codes
+                    )
+                )
                 # The benchmark may fetch bars after the strategy's loader scope has ended.
                 with ohlc_price_policy(config.get("allow_nonpositive_prices") is True):
                     result = resolve_benchmark(
@@ -1120,6 +1135,11 @@ class BaseEngine(ABC):
                         end_date=config.get("end_date", ""),
                         interval=interval,
                         loader=loader if source != "auto" or frozen else None,
+                        aggregate_four_hours_in_utc=aggregate_four_hours_in_utc,
+                    )
+                if result is not None:
+                    result = result.on_evaluation_clock(
+                        dates, (data_map[code] for code in basket_codes), interval
                     )
             external_equity = result.normalized_equity_over(dates) if result is not None else None
             if result is not None and external_equity is not None:
@@ -1284,7 +1304,11 @@ class BaseEngine(ABC):
 
             prices = benchmark_to_save.input_prices()
             write_benchmark_prices(run_dir / BENCHMARK_PRICE_ARTIFACT, prices)
-            benchmark_input = {"ticker": benchmark_to_save.ticker, "path": BENCHMARK_PRICE_ARTIFACT}
+            benchmark_input = {
+                "ticker": benchmark_to_save.ticker,
+                "path": BENCHMARK_PRICE_ARTIFACT,
+                **benchmark_to_save.provenance,
+            }
             if prices.index.tz is not None:
                 benchmark_input["timezone"] = str(prices.index.tz)
 

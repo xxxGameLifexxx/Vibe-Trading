@@ -8,7 +8,7 @@ import hashlib
 import io
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pandas as pd
@@ -23,6 +23,7 @@ BENCHMARK_PRICE_ARTIFACT = f"artifacts/{BENCHMARK_PRICE_FILENAME}"
 class FrozenBenchmarkInput:
     ticker: str
     prices: pd.DataFrame
+    provenance: dict[str, str] = field(default_factory=dict)
 
 
 def read_frozen_input(snapshot: Path, entry: dict, label: str) -> bytes:
@@ -242,6 +243,23 @@ def frozen_benchmark_entry(manifest: dict) -> dict | None:
     return entry
 
 
+def benchmark_provenance(entry: dict) -> dict[str, str]:
+    """Keep optional adapter and bar-clock evidence with a frozen reference."""
+    fields = (
+        "source",
+        "source_timezone",
+        "timestamp_basis",
+        "evaluation_timezone",
+        "aggregation_input_interval",
+    )
+    metadata = {}
+    for key in fields:
+        value = entry.get(key)
+        if isinstance(value, str) and value:
+            metadata[key] = value
+    return metadata
+
+
 def load_frozen_benchmark(manifest_path: str, manifest: dict, config: dict) -> FrozenBenchmarkInput | None:
     """Read a reference separately from the strategy's instruments and calendar."""
     entry = frozen_benchmark_entry(manifest)
@@ -254,7 +272,7 @@ def load_frozen_benchmark(manifest_path: str, manifest: dict, config: dict) -> F
         raise ValueError("frozen benchmark differs from the requested ticker")
     prices = read_benchmark_prices(raw, entry.get("timezone"))
     visible = slice_calendar(prices, config["start_date"], config["end_date"]).copy()
-    return FrozenBenchmarkInput(ticker, visible)
+    return FrozenBenchmarkInput(ticker, visible, benchmark_provenance(entry))
 
 
 def load_frozen_frames(manifest_path: str, config: dict, *, roots: FileRoots) -> tuple[dict, dict]:
