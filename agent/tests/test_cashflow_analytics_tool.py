@@ -108,6 +108,54 @@ def test_flows_can_be_loaded_from_a_file_and_internal_kinds_are_ignored(
     assert payload["summary"]["time_weighted_return"] == pytest.approx(-0.01, abs=1e-9)
 
 
+@pytest.mark.parametrize("reporting_currency", ["USD", "eur", None])
+@pytest.mark.parametrize("flow_source", ["inline", "csv"])
+def test_flow_currency_matches_reporting_currency_for_both_sources(
+    tmp_path: Path, flow_source: str, reporting_currency: str | None
+) -> None:
+    valuations = [
+        {"date": "2024-01-01", "value": 1000.0},
+        {"date": "2024-07-01", "value": 1200.0},
+    ]
+    if flow_source == "inline":
+        inputs = {
+            "flows": [
+                {
+                    "date": "2024-07-01",
+                    "amount": -100.0,
+                    "kind": "contribution",
+                    "currency": "EUR",
+                }
+            ]
+        }
+    else:
+        path = tmp_path / "flows.csv"
+        path.write_text(
+            "date,amount,kind,currency\n2024-07-01,-100,contribution,EUR\n",
+            encoding="utf-8",
+        )
+        inputs = {"flows_path": str(path)}
+
+    result = json.loads(
+        CashFlowPerformanceTool().execute(
+            valuations=valuations,
+            currency=reporting_currency,
+            **inputs,
+        )
+    )
+
+    if reporting_currency == "USD":
+        assert result["status"] == "error"
+        assert "USD" in result["error"] and "EUR" in result["error"]
+        assert "summary" not in result
+    else:
+        assert result["status"] == "ok"
+        assert result["inputs"]["currency"] == "EUR"
+        assert result["summary"]["net_external_flow"] == 100.0
+        assert result["summary"]["time_weighted_return"] == pytest.approx(0.10)
+        assert result["summary"]["modified_dietz_return"] == pytest.approx(0.10)
+
+
 @pytest.mark.parametrize("flag", ["false", "False", "0", "no"])
 def test_a_string_false_invert_sign_leaves_file_amounts_alone(
     tmp_path: Path, flag: str

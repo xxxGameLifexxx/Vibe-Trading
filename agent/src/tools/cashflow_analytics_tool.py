@@ -103,7 +103,10 @@ class CashFlowPerformanceTool(BaseTool):
                         },
                         "currency": {
                             "type": "string",
-                            "description": "Overrides the top-level currency.",
+                            "description": (
+                                "Currency of this amount. When a reporting currency is "
+                                "declared, this field defaults to it and must agree with it."
+                            ),
                         },
                     },
                     "required": ["date", "amount", "kind"],
@@ -119,8 +122,9 @@ class CashFlowPerformanceTool(BaseTool):
             "currency": {
                 "type": "string",
                 "description": (
-                    "Reporting currency. Required for inline flows that do not "
-                    "carry their own, and for a file with no currency column."
+                    "Reporting currency for valuations and cash flows. Required when a "
+                    "flow omits its currency. Otherwise the tool can infer the common "
+                    "currency from the flows."
                 ),
             },
             "flows_default_kind": {
@@ -347,7 +351,7 @@ def _resolve_flows(kwargs: dict[str, Any]) -> CashFlowSeries | None:
 
     Raises:
         ValueError: If both sources were given, an inline record is malformed,
-            or a currency is missing. File problems surface as
+            or currencies are missing or inconsistent. File problems surface as
             ``CashFlowIngestError``, which is a ``ValueError``.
     """
     inline = kwargs.get("flows")
@@ -400,7 +404,7 @@ def _resolve_flows(kwargs: dict[str, Any]) -> CashFlowSeries | None:
             raise ValueError(f"flows[{index}] is missing {exc.args[0]!r}") from exc
         except ValueError as exc:
             raise ValueError(f"flows[{index}]: {exc}") from exc
-    return CashFlowSeries(tuple(records))
+    return CashFlowSeries(tuple(records), currency=currency)
 
 
 def _coerce_flow_timing(raw: Any) -> str:
