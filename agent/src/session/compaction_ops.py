@@ -15,7 +15,10 @@ COLLAPSE_HEAD = 900
 COLLAPSE_TAIL = 500
 
 _STUB_RESULT_CONTENT = "[Result from earlier context — see summary above]"
-_HANDOFF_SUMMARY_PREFIX = "[Conversation compressed — handoff summary."
+_HANDOFF_SUMMARY_PREFIXES = (
+    "[Conversation compressed — handoff summary]",
+    "[Conversation compressed — handoff summary.",
+)
 
 TAIL_TOKEN_BUDGET = 20_000
 SUMMARY_CHUNK_CHARS = 80_000
@@ -149,7 +152,7 @@ def _context_collapse(messages: list, *, preserve_tool_call_ids: Optional[set[st
         if not isinstance(content, str) or len(content) <= COLLAPSE_TEXT_MIN:
             continue
         # The handoff may be the only remaining copy of older context.
-        if content.startswith(_HANDOFF_SUMMARY_PREFIX):
+        if content.startswith(_HANDOFF_SUMMARY_PREFIXES):
             continue
         if _result_data_gone(content):
             continue
