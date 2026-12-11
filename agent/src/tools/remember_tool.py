@@ -112,7 +112,7 @@ class RememberTool(BaseTool):
         memory_type = kwargs.get("memory_type", "project")
         try:
             path = self._memory.add(title, content, memory_type, description=title)
-        except ValueError as exc:
+        except (ValueError, TimeoutError) as exc:
             return json.dumps({"status": "error", "error": str(exc)})
         if path is None:
             return json.dumps(

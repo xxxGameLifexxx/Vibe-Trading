@@ -15,8 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator, List, Optional
 
-from src.product.resources.frontmatter import parse_frontmatter
 from src.config.paths import get_runtime_root
+from src.memory.storage import select_save_path, update_memory_index, write_memory_text
+from src.product.resources.frontmatter import parse_frontmatter
 
 logger = logging.getLogger(__name__)
 
@@ -591,19 +592,21 @@ class PersistentMemory:
         try:
             with memory_lock(self._dir) as acquired:
                 if not acquired:
-                    logger.warning(
-                        "add(%s): lock timeout, best-effort write", stripped_name
-                    )
-                path.write_text(frontmatter, encoding="utf-8")
-                # path.relative_to(self._dir), not path.name: under
-                # VT_MEMORY_HIERARCHY the file lives at
-                # "{memory_type}/{slug}.md", so path.name alone is just
-                # "{slug}.md" -- identical for two entries sharing a title but
-                # different memory_type. That collapsed _update_index's match
-                # key, so the second add() silently overwrote the first
-                # entry's row instead of keeping both, per #1525's intent.
+                    raise TimeoutError("Memory is busy. Retry the save.")
+                primary = path
+                path = select_save_path(primary, safe_name)
+                write_memory_text(path, frontmatter)
+                # Keep category directories in the links so same-title
+                # memories under different categories have distinct anchors.
                 index_key = path.relative_to(self._dir).as_posix()
-                self._update_index(stripped_name, index_key, description or stripped_name)
+                legacy_filename = (
+                    primary.relative_to(self._dir).as_posix()
+                    if path != primary
+                    else None
+                )
+                self._update_index(
+                    safe_name, index_key, safe_desc, legacy_filename=legacy_filename
+                )
 
                 if get_env_config().memory.links_enabled:
                     try:
@@ -729,31 +732,23 @@ class PersistentMemory:
 
         return True
 
-    def _update_index(self, title: str, filename: str, description: str) -> None:
-        """Append or update an entry in MEMORY.md."""
-        new_line = f"- [{title}]({filename}) — {description}"
-
-        if self._index_path.exists():
-            lines = self._index_path.read_text(encoding="utf-8").split("\n")
-            updated = False
-            # Match on the filename, not just the title: two different
-            # memory_types produce two different files for the same title
-            # (add() names the file "{memory_type}_{slug}.md"), and matching
-            # on title alone made the second add() silently clobber the
-            # first entry's index row even though both files exist on disk.
-            target_prefix = f"- [{title}]({filename})"
-            for i, line in enumerate(lines):
-                if line.startswith(target_prefix):
-                    lines[i] = new_line
-                    updated = True
-                    break
-            if not updated:
-                lines.append(new_line)
-            text = "\n".join(lines[:MAX_INDEX_LINES])
-        else:
-            text = new_line
-
-        self._index_path.write_text(text, encoding="utf-8")
+    def _update_index(
+        self,
+        title: str,
+        filename: str,
+        description: str,
+        *,
+        legacy_filename: str | None = None,
+    ) -> None:
+        """Append or update the entry, clearing its legacy colliding link."""
+        update_memory_index(
+            self._index_path,
+            title,
+            filename,
+            description,
+            max_lines=MAX_INDEX_LINES,
+            legacy_filename=legacy_filename,
+        )
 
     def _rebuild_index(self) -> None:
         """Rebuild MEMORY.md from all existing entry files."""

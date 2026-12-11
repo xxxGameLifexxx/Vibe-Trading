@@ -385,8 +385,11 @@ Start `vibe-trading` for the interactive terminal. Type `/help` at the prompt to
 |---|---|
 | `/model` | Switch the provider or model for the session. |
 | `/history` | Browse and resume a prior conversation. |
+| `/memory` | List preferences and research notes saved across sessions. |
 | `/show <run-id>` | Inspect the results of a saved run. |
 | `/pine` | Export the current strategy as a Pine Script indicator. |
+
+Ask the agent to remember separate findings under distinct titles. Saving the same title in the same memory category updates the existing note.
 
 From the shell, `vibe-trading alpha list` browses the factor libraries and `vibe-trading playbook list` shows the scheduled research templates.
 

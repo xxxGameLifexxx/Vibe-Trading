@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from typing import Any, Dict
 
 # Opening ---, optional meta lines, closing ---. The closing fence may be at
@@ -13,13 +14,16 @@ _FRONTMATTER_RE = re.compile(
 )
 
 
-def parse_frontmatter(text: str) -> tuple[Dict[str, Any], str]:
+def parse_frontmatter(
+    text: str, *, literal_fields: Collection[str] = ()
+) -> tuple[Dict[str, Any], str]:
     """Parse YAML-like frontmatter and body from a markdown file.
 
     Recognizes plain and quoted strings, bracketed lists, and booleans.
 
     Args:
         text: Markdown text with optional frontmatter delimited by `---`.
+        literal_fields: Fields to read as literal strings instead of interpreting their values.
 
     Returns:
         The metadata dict and stripped body text. Without frontmatter, the metadata
@@ -37,7 +41,9 @@ def parse_frontmatter(text: str) -> tuple[Dict[str, Any], str]:
         key, value = line.split(":", 1)
         key = key.strip()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        if key in literal_fields:
+            meta[key] = value
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             meta[key] = value[1:-1]
         elif value.startswith("[") and value.endswith("]"):
             items = [item.strip().strip("'\"") for item in value[1:-1].split(",")]
