@@ -75,7 +75,8 @@ class BenchmarkResult:
 
         Returns:
             The buy-and-hold return over the overlap, or ``None`` when fewer
-            than two benchmark closes fall inside it.
+            than two benchmark closes fall inside it or the entry price is
+            unusable.
         """
         equity = self.normalized_equity_over(dates)
         return float(equity.iloc[-1]) - 1.0 if equity is not None else None
@@ -142,8 +143,10 @@ def resolve_benchmark(
                         contract prohibits a fallback to a different source.
 
     Returns:
-        BenchmarkResult with return series and total return, or None if no
-        benchmark applies (forex, or fetch failure).
+        BenchmarkResult with fetched prices and close-based diagnostics, or
+        None if no benchmark applies or fewer than two closes are available.
+        Use ``normalized_equity_over`` to check the evaluated window's entry
+        price and coverage.
     """
     ticker = explicit or default_benchmark(strategy_codes, source)
     if ticker is None:
@@ -165,10 +168,7 @@ def resolve_benchmark(
     except Exception:
         return None
 
-    result = benchmark_from_prices(ticker, bench_df)
-    # Keep the full-fetch admission rule. A frozen result was already admitted;
-    # a shorter trial window should apply the window's own entry-price rules.
-    return result if result is not None and result.total_ret is not None else None
+    return benchmark_from_prices(ticker, bench_df)
 
 
 def benchmark_from_prices(ticker: str, prices: pd.DataFrame) -> BenchmarkResult | None:

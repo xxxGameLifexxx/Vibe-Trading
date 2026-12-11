@@ -32,7 +32,13 @@ _EVALUATION_START = str(_DATES[2].date())
 
 def _bars(opens: list[float], closes: list[float], dates=_DATES) -> pd.DataFrame:
     return pd.DataFrame(
-        {"open": opens, "high": closes, "low": opens, "close": closes, "volume": [1_000.0] * len(closes)},
+        {
+            "open": opens,
+            "high": np.maximum(opens, closes),
+            "low": np.minimum(opens, closes),
+            "close": closes,
+            "volume": [1_000.0] * len(closes),
+        },
         index=dates,
     ).rename_axis("date")
 
@@ -120,6 +126,58 @@ def test_external_benchmark_equity_recovers_after_negative_close(tmp_path, monke
     assert metrics["benchmark_kind"] == "external"
     assert metrics["benchmark_return"] == pytest.approx(1.0)
     assert equity["benchmark_equity"].tolist() == pytest.approx([120_000, -50_000, 200_000])
+
+
+@pytest.mark.parametrize(
+    ("first_open", "warmup"),
+    [(10.0, False), (-3.0, True)],
+    ids=["negative-first-close", "nonpositive-warmup-entry"],
+)
+def test_signed_external_benchmark_uses_evaluated_entry(
+    tmp_path, monkeypatch, first_open, warmup
+):
+    closes = [-2.0, 8.0, 10.0, 11.0, 12.0]
+    frames = {
+        "AAPL.US": _bars([10.0] * len(_DATES), [10.0] * len(_DATES)),
+        "SPY.US": _bars([first_open, 8.0, 10.0, 11.0, 12.0], closes),
+    }
+    metrics, equity = _run(
+        tmp_path,
+        monkeypatch,
+        benchmark="SPY.US",
+        frames=frames,
+        allow_nonpositive_prices=True,
+        warmup=warmup,
+    )
+
+    assert metrics["benchmark_kind"] == "external"
+    assert metrics["benchmark_return"] == pytest.approx(12.0 / 10.0 - 1.0)
+    assert metrics["excess_return"] == pytest.approx(-(12.0 / 10.0 - 1.0))
+    evaluated_closes = closes[2:] if warmup else closes
+    assert equity["benchmark_equity"].tolist() == pytest.approx(
+        np.asarray(evaluated_closes) / 10.0 * 100_000
+    )
+
+
+def test_signed_external_benchmark_without_positive_entry_still_falls_back(
+    tmp_path, monkeypatch
+):
+    frames = {
+        "AAPL.US": _bars([10.0] * len(_DATES), [10.0] * len(_DATES)),
+        "SPY.US": _bars([-3.0, 8.0, 10.0, 11.0, 12.0], [-2.0, 8.0, 10.0, 11.0, 12.0]),
+    }
+    metrics, equity = _run(
+        tmp_path,
+        monkeypatch,
+        benchmark="SPY.US",
+        frames=frames,
+        allow_nonpositive_prices=True,
+        warmup=False,
+    )
+
+    assert metrics["benchmark_kind"] == "equal_weight"
+    assert metrics["benchmark_return"] == 0.0
+    assert equity["benchmark_equity"].tolist() == [100_000.0] * len(_DATES)
 
 
 def test_external_benchmark_keeps_cash_until_first_overlap(tmp_path, monkeypatch):
