@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -48,7 +48,7 @@ def _finite(value: float | None) -> float | None:
 
 
 def _validate_weights(
-    closes: pd.DataFrame, weights: Mapping[str, float]
+    symbols: set[str], weights: Mapping[str, float]
 ) -> tuple[dict[str, float], list[str]]:
     """Validate weights and preserve the exposure semantics for each book type.
 
@@ -63,7 +63,7 @@ def _validate_weights(
     if not weights:
         raise ValueError("weights must name at least one symbol")
 
-    unknown = [sym for sym in weights if sym not in closes.columns]
+    unknown = [sym for sym in weights if sym not in symbols]
     if unknown:
         raise ValueError(
             f"weights reference symbols with no price data: {sorted(unknown)}"
@@ -97,25 +97,33 @@ def _validate_weights(
 
 
 def compute_risk_xray(
-    closes: pd.DataFrame,
+    closes: pd.DataFrame | Mapping[str, pd.Series],
     weights: Mapping[str, float],
     *,
     periods_per_year: int | None = PERIODS_PER_YEAR,
     var_levels: Sequence[float] = VAR_LEVELS,
     min_history: int = MIN_HISTORY_DAYS,
+    annualize: bool = True,
+    annualization_check: Callable[[pd.Index, pd.Index], bool] | None = None,
 ) -> dict[str, Any]:
     """Compute the risk x-ray for a weighted basket.
 
     Args:
-        closes: Close-price panel, one column per symbol, sorted by date.
+        closes: A sorted close-price panel, or individual close series to
+            align after excluding positions with insufficient history.
         weights: Symbol → weight. Long-only weights are normalized to sum 1 with
             a warning when needed. Long/short weights preserve their actual
             exposure; concentration is computed from gross shares instead.
-        periods_per_year: Annualization factor for the bar interval; ``None``
+        periods_per_year: Bars per year for the return interval. ``None``
             falls back to span-derived calendar annualization (mirrors
             ``calc_metrics``) — the runner's cross-market convention.
         var_levels: Tail levels for historical VaR / expected shortfall.
         min_history: Minimum valid bars a symbol must have to be included.
+        annualize: Include annualized values. Set to False when the bar basis
+            is unavailable and only per-observation and relative risk are known.
+        annualization_check: Optional validation of the predecessor and endpoint
+            labels for each complete return. The report inputs record the applied
+            periods_per_year when this check is requested.
 
     Returns:
         A strict-JSON-safe dict (``json.dumps(..., allow_nan=False)`` must
@@ -127,20 +135,25 @@ def compute_risk_xray(
         ValueError: On unusable input (empty panel, bad weights, or nothing
             left after the history filter / calendar alignment).
     """
-    if closes is None or closes.empty:
+    if (
+        closes is None
+        or not len(closes)
+        or (isinstance(closes, pd.DataFrame) and closes.empty)
+    ):
         raise ValueError("price panel is empty")
-    frame = closes.dropna(axis=1, how="all")
-    if frame.empty:
+    counts = {symbol: int(prices.count()) for symbol, prices in closes.items()}
+    available = {symbol for symbol, count in counts.items() if count > 0}
+    if not available:
         raise ValueError("price panel has no non-NaN closes")
 
-    weights, warnings = _validate_weights(frame, weights)
+    weights, warnings = _validate_weights(available, weights)
 
     # History filter: thin symbols are excluded rather than allowed to skew
     # the whole x-ray on a handful of bars.
     kept: list[str] = []
     skipped: list[dict[str, str]] = []
     for sym in weights:
-        valid = int(frame[sym].count())
+        valid = counts[sym]
         if valid < min_history:
             skipped.append(
                 {
@@ -169,7 +182,11 @@ def compute_risk_xray(
                 "weights renormalized over symbols that survived the history filter"
             )
 
-    aligned = frame[kept].dropna(axis=0, how="any")
+    if isinstance(closes, pd.DataFrame):
+        frame = closes[kept]
+    else:
+        frame = pd.DataFrame({symbol: closes[symbol] for symbol in kept}).sort_index()
+    aligned = frame.dropna(axis=0, how="any")
     if len(aligned) < 2:
         raise ValueError(
             "fewer than 2 shared trading days after aligning calendars across symbols"
@@ -178,16 +195,22 @@ def compute_risk_xray(
     # Compute each one-bar return before dropping incomplete shared dates.
     # Otherwise an interior missing close becomes a multi-bar move presented
     # as one observation and distorts volatility and tail risk.
-    returns = frame[kept].pct_change(fill_method=None).dropna(how="any")
+    returns = frame.pct_change(fill_method=None).dropna(how="any")
     if returns.empty:
         raise ValueError("no overlapping return observations across symbols")
 
     w = np.array([weights[sym] for sym in kept], dtype=float)
     port = returns.to_numpy(dtype=float) @ w
     port_returns = pd.Series(port, index=returns.index)
+    if annualize and annualization_check is not None:
+        positions = frame.index.get_indexer(returns.index)
+        annualize = annualization_check(frame.index[positions - 1], returns.index)
+    annual_factor = (
+        _annualize_factor(periods_per_year, returns.index) if annualize else None
+    )
     # The row before the first valid return always has closes for every kept symbol.
-    first_return_position = frame[kept].index.get_loc(returns.index[0])
-    entry_label = frame[kept].index[first_return_position - 1]
+    first_return_position = frame.index.get_loc(returns.index[0])
+    entry_label = frame.index[first_return_position - 1]
 
     result: dict[str, Any] = {
         "inputs": {
@@ -200,9 +223,9 @@ def compute_risk_xray(
         },
         "concentration": _concentration(w),
         "exposure": _exposure(w),
-        "volatility": _volatility(port_returns, periods_per_year),
+        "volatility": _volatility(port_returns, annual_factor),
         "risk_contributions": _risk_contributions(
-            returns, w, port_returns, periods_per_year
+            returns, w, port_returns, annual_factor
         ),
         "drawdown": _drawdown(
             port_returns,
@@ -215,6 +238,8 @@ def compute_risk_xray(
         "skipped": skipped,
         "warnings": warnings,
     }
+    if annualization_check is not None:
+        result["inputs"]["periods_per_year"] = periods_per_year if annualize else None
     return result
 
 
@@ -247,7 +272,7 @@ def _exposure(w: np.ndarray) -> dict[str, Any]:
     }
 
 
-def _volatility(port: pd.Series, ppy: int | None) -> dict[str, Any]:
+def _volatility(port: pd.Series, annual_factor: float | None) -> dict[str, Any]:
     vol = float(port.std(ddof=1)) if len(port) > 1 else None
     # Zero-target downside deviation: root mean square of the losses over every
     # return period, matching ``calc_metrics`` Sortino. The sample standard
@@ -256,18 +281,23 @@ def _volatility(port: pd.Series, ppy: int | None) -> dict[str, Any]:
     downside_dev = (
         float(np.sqrt((port.clip(upper=0.0) ** 2).mean())) if len(port) > 0 else None
     )
-    annualize = _annualize_factor(ppy, port.index)
     return {
         "daily_vol": _finite(vol),
-        "annualized_vol": _finite(vol * annualize) if vol is not None else None,
+        "annualized_vol": (
+            _finite(vol * annual_factor)
+            if vol is not None and annual_factor is not None
+            else None
+        ),
         "downside_deviation_annualized": (
-            _finite(downside_dev * annualize) if downside_dev is not None else None
+            _finite(downside_dev * annual_factor)
+            if downside_dev is not None and annual_factor is not None
+            else None
         ),
     }
 
 
 def _risk_contributions(
-    returns: pd.DataFrame, weights: np.ndarray, port: pd.Series, ppy: int | None
+    returns: pd.DataFrame, weights: np.ndarray, port: pd.Series, annual_factor: float | None
 ) -> dict[str, Any]:
     """Euler volatility components, on the x-ray's shared return sample."""
     assets = [
@@ -289,12 +319,13 @@ def _risk_contributions(
         return result
 
     vol = float(port.std(ddof=1))
-    annualize = _annualize_factor(ppy, port.index)
-    result["annualized_volatility"] = _finite(vol * annualize)
+    if annual_factor is not None:
+        result["annualized_volatility"] = _finite(vol * annual_factor)
     if vol == 0:
         result["status"] = "zero_variance"
-        for row in assets:
-            row["risk_contribution"] = 0.0
+        if annual_factor is not None:
+            for row in assets:
+                row["risk_contribution"] = 0.0
         return result
 
     # Cov(r_i, r_p) avoids building and factoring an N-by-N covariance matrix.
@@ -306,7 +337,8 @@ def _risk_contributions(
     components = weights * covariance / vol
     result["status"] = "ok"
     for row, component in zip(assets, components):
-        row["risk_contribution"] = _finite(component * annualize)
+        if annual_factor is not None:
+            row["risk_contribution"] = _finite(component * annual_factor)
         row["contribution_pct"] = _finite(100 * component / vol)
     return result
 

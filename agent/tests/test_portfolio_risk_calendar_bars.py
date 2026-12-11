@@ -19,7 +19,6 @@ from src.tools.portfolio_risk_tool import PortfolioRiskXrayTool
         ("1w", "W-FRI", 52),
         ("1M", "MS", 12),
         ("1D", "B", 252),
-        ("1m", "min", 252),
     ],
 )
 def test_public_tool_annualizes_calendar_bars(
@@ -51,6 +50,7 @@ def test_public_tool_annualizes_calendar_bars(
     assert vol["daily_vol"] > 0
     observed_vol = pd.Series(closes).pct_change(fill_method=None).dropna().std(ddof=1)
     assert vol["annualized_vol"] == pytest.approx(observed_vol * math.sqrt(annual_bars))
+    assert result["meta"]["periods_per_year"] == annual_bars
 
 
 @pytest.fixture

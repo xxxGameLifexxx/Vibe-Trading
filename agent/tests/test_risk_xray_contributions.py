@@ -107,13 +107,16 @@ def test_single_active_asset_owns_all_risk(weights):
         assert rows["BBB"]["risk_contribution"] == 0.0
 
 
-def test_exactly_hedged_portfolio_has_zero_components_but_no_risk_shares():
+@pytest.mark.parametrize("annualize,expected_component", [(True, 0.0), (False, None)])
+def test_exactly_hedged_portfolio_has_no_risk_shares(annualize, expected_component):
     closes = _panel({"AAA": [0.1, -0.1], "BBB": [0.1, -0.1]})
-    report = compute_risk_xray(closes, {"AAA": 1.0, "BBB": -1.0}, min_history=2)
+    report = compute_risk_xray(
+        closes, {"AAA": 1.0, "BBB": -1.0}, min_history=2, annualize=annualize
+    )
     risk = report["risk_contributions"]
     assert risk["status"] == "zero_variance"
-    assert risk["annualized_volatility"] == 0.0
-    assert all(row["risk_contribution"] == 0.0 for row in risk["assets"])
+    assert risk["annualized_volatility"] == expected_component
+    assert all(row["risk_contribution"] == expected_component for row in risk["assets"])
     assert all(row["contribution_pct"] is None for row in risk["assets"])
     json.dumps(report, allow_nan=False)
 
