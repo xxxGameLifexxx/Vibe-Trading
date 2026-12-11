@@ -131,11 +131,44 @@ class TestReindexEntry:
                 "aaa111", "NVDA note", "d", "", "original body mentions copper futures"
             )
             idx.index_entry(
-                "aaa111", "NVDA note", "d", "", "compressed digest about gold"
+                "aaa111",
+                "NVDA note",
+                "d",
+                "",
+                "compressed digest about gold",
+                replaces_entry_id="aaa111",
             )
 
             assert [m.entry_id for m in idx.search("gold")] == ["aaa111"]
             assert idx.search("copper") == []
+            assert self._fts_integrity_ok(idx)
+        finally:
+            idx.close()
+
+    def test_replacement_rolls_back_if_delete_fails(self, tmp_path: Path) -> None:
+        idx = MemorySearchIndex(db_path=tmp_path / "replacement.db")
+        try:
+            idx.index_entry("aaa111", "Momentum note", "", "", "old momentum signal")
+            conn = idx._get_conn()
+            conn.execute(
+                "CREATE TEMP TRIGGER reject_old_row_delete BEFORE DELETE ON memories "
+                "BEGIN SELECT RAISE(ABORT, 'fixture blocked old row deletion'); END"
+            )
+
+            with pytest.raises(
+                sqlite3.IntegrityError, match="fixture blocked old row deletion"
+            ):
+                idx.index_entry(
+                    "bbb222",
+                    "Momentum note",
+                    "",
+                    "",
+                    "new momentum signal",
+                    replaces_entry_id="aaa111",
+                )
+
+            rows = conn.execute("SELECT id, body FROM memories").fetchall()
+            assert rows == [("aaa111", "old momentum signal")]
             assert self._fts_integrity_ok(idx)
         finally:
             idx.close()

@@ -185,6 +185,15 @@ def _coerce_str(value: object, default: str = "") -> str:
     return str(value)
 
 
+def _entry_id(meta: dict, path: Path, mtime: float) -> str:
+    """Resolve the stored ID or derive the ID used for legacy files."""
+    entry_id = str(meta.get("id", ""))
+    if len(entry_id) == 6:
+        return entry_id
+    name = meta.get("name", path.stem)
+    return hashlib.sha256(f"{name}{mtime}".encode()).hexdigest()[:6]
+
+
 def _parse_timestamp(value: object, fallback: float) -> float:
     """Parse a timestamp from frontmatter. Returns epoch float."""
     if value is None:
@@ -279,12 +288,7 @@ class PersistentMemory:
                 ac = max(0, int(ac))
             except (TypeError, ValueError):
                 ac = 0
-            # Generate id if missing
-            entry_id = str(meta.get("id", ""))
-            if not entry_id or len(entry_id) != 6:
-                entry_id = hashlib.sha256(
-                    f"{meta.get('name', path.stem)}{mtime}".encode()
-                ).hexdigest()[:6]
+            entry_id = _entry_id(meta, path, mtime)
 
             # Timestamps and importance
             created = _parse_timestamp(meta.get("created_at"), mtime)
@@ -538,7 +542,8 @@ class PersistentMemory:
             slug = f"{slug}_{digest}" if slug else digest
 
         from src.config.accessor import get_env_config
-        if get_env_config().memory.hierarchy_enabled:
+        memory_config = get_env_config().memory
+        if memory_config.hierarchy_enabled:
             from src.memory.hierarchy import MemoryHierarchy
             hierarchy = MemoryHierarchy(self._dir)
             # route_entry() treats its second argument as the leaf filename
@@ -590,10 +595,21 @@ class PersistentMemory:
             return None
         try:
             with memory_lock(self._dir) as acquired:
+                previous_entry_id = None
                 if not acquired:
                     logger.warning(
                         "add(%s): lock timeout, best-effort write", stripped_name
                     )
+                elif memory_config.fts_index_enabled:
+                    try:
+                        old_meta, _ = parse_frontmatter(
+                            path.read_text(encoding="utf-8")
+                        )
+                        previous_entry_id = _entry_id(
+                            old_meta, path, path.stat().st_mtime
+                        )
+                    except (OSError, UnicodeError):
+                        pass
                 path.write_text(frontmatter, encoding="utf-8")
                 # path.relative_to(self._dir), not path.name: under
                 # VT_MEMORY_HIERARCHY the file lives at
@@ -605,7 +621,7 @@ class PersistentMemory:
                 index_key = path.relative_to(self._dir).as_posix()
                 self._update_index(stripped_name, index_key, description or stripped_name)
 
-                if get_env_config().memory.links_enabled:
+                if memory_config.links_enabled:
                     try:
                         from src.memory.semantic_links import SemanticLinker, _tokenize_for_bm25
                         linker = SemanticLinker(self._dir)
@@ -639,7 +655,7 @@ class PersistentMemory:
                     except Exception:
                         logger.debug("semantic link discovery failed", exc_info=True)
 
-                if get_env_config().memory.fts_index_enabled:
+                if memory_config.fts_index_enabled:
                     try:
                         from src.memory.search_index import get_shared_index
                         index = get_shared_index()
@@ -649,6 +665,7 @@ class PersistentMemory:
                             description=safe_desc,
                             keywords="",
                             body=clean_content,
+                            replaces_entry_id=previous_entry_id,
                         )
                     except Exception:
                         logger.debug("FTS5 index_entry failed", exc_info=True)

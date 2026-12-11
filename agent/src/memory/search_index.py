@@ -331,6 +331,8 @@ class MemorySearchIndex:
         description: str,
         keywords: str,
         body: str,
+        *,
+        replaces_entry_id: Optional[str] = None,
     ) -> None:
         """Upsert a memory entry into the index.
 
@@ -340,21 +342,26 @@ class MemorySearchIndex:
             description: One-line description.
             keywords: Space-joined keywords.
             body: Full body text (truncated to 50k chars).
+            replaces_entry_id: Previous ID to remove in the same transaction.
         """
         with self._op_lock:
             conn = self._get_conn()
             try:
-                conn.execute(
-                    _UPSERT_SQL,
-                    (
-                        entry_id,
-                        self._prepare_cjk(title),
-                        self._prepare_cjk(description),
-                        self._prepare_cjk(keywords),
-                        self._prepare_cjk(body[:_MAX_BODY_LEN]),
-                    ),
-                )
-                conn.commit()
+                with conn:
+                    conn.execute(
+                        _UPSERT_SQL,
+                        (
+                            entry_id,
+                            self._prepare_cjk(title),
+                            self._prepare_cjk(description),
+                            self._prepare_cjk(keywords),
+                            self._prepare_cjk(body[:_MAX_BODY_LEN]),
+                        ),
+                    )
+                    if replaces_entry_id is not None and replaces_entry_id != entry_id:
+                        conn.execute(
+                            "DELETE FROM memories WHERE id = ?", (replaces_entry_id,)
+                        )
             except sqlite3.OperationalError as exc:
                 logger.debug("index_entry failed for %s: %s", entry_id, exc)
 

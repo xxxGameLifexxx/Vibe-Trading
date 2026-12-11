@@ -193,6 +193,81 @@ class TestFtsAddThenSearchFinds:
         assert len(results) >= 1
         assert any("quant" in e.title.lower() for e in results)
 
+    @pytest.mark.parametrize("hierarchy", ["false", "true"])
+    def test_remember_replaces_only_the_overwritten_fts_row(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fts_db: Path,
+        hierarchy: str,
+    ) -> None:
+        from src.memory.search_index import get_shared_index
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        monkeypatch.setenv("VT_MEMORY_HIERARCHY", hierarchy)
+        reset_env_config()
+        memory = PersistentMemory(tmp_path / "memory")
+        tool = RememberTool(memory=memory)
+        title = "Weekly momentum rebalance"
+        reference = "The reference describes the weekly momentum signal."
+        saved = tool.execute(
+            action="save", title=title, content=reference, memory_type="reference"
+        )
+        assert json.loads(saved)["status"] == "ok"
+        for revision in range(3):
+            current = f"The momentum strategy note is revision {revision}."
+            saved = tool.execute(action="save", title=title, content=current)
+            assert json.loads(saved)["status"] == "ok"
+
+        entries = {entry.memory_type: entry for entry in memory.list_entries()}
+        expected_ids = sorted(entry.id for entry in entries.values())
+        db = get_shared_index()._get_conn()
+        rows = db.execute("SELECT id FROM memories ORDER BY id").fetchall()
+        assert rows == [(entry_id,) for entry_id in expected_ids]
+        assert {kind: entry.body for kind, entry in entries.items()} == {
+            "project": current,
+            "reference": reference,
+        }
+        recalled = json.loads(tool.execute(action="recall", query="momentum"))
+        assert recalled["count"] == 2
+        assert {entry["type"]: entry["content"] for entry in recalled["memories"]} == {
+            "project": current,
+            "reference": reference,
+        }
+
+    def test_failed_remember_overwrite_keeps_previous_fts_row(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fts_db: Path
+    ) -> None:
+        from src.memory.search_index import get_shared_index
+
+        monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "true")
+        reset_env_config()
+        memory = PersistentMemory(tmp_path / "memory")
+        tool = RememberTool(memory=memory)
+        title = "Weekly momentum rebalance"
+        original = "Use the existing momentum window."
+        answer = json.loads(tool.execute(action="save", title=title, content=original))
+        assert answer["status"] == "ok"
+        path = Path(answer["path"])
+        previous = memory.list_entries()[0]
+        write_text = Path.write_text
+
+        def fail_overwrite(target, *args, **kwargs):
+            if target == path:
+                raise OSError("fixture has no write space")
+            return write_text(target, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", fail_overwrite)
+        with pytest.raises(OSError, match="fixture has no write space"):
+            tool.execute(
+                action="save", title=title, content="Try a different momentum window."
+            )
+
+        db = get_shared_index()._get_conn()
+        rows = db.execute("SELECT id, body FROM memories").fetchall()
+        assert rows == [(previous.id, original)]
+        assert memory.list_entries()[0].body == original
+
     def test_fts_stale_rows_do_not_displace_current_memories(self, tmp_path, monkeypatch, fts_db):
         """Discarding a stale FTS row must not shrink the requested result set."""
         monkeypatch.setenv("VT_MEMORY_FTS_INDEX", "false")
