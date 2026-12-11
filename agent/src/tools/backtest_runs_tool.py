@@ -23,6 +23,7 @@ from typing import Any
 from src.agent.tools import BaseTool, FileBoundTool
 from src.config.limits import TOOL_RESULT_LIMIT
 from src.config.paths import get_runs_dir
+from src.product.tool_results import ARCHIVE_MANIFEST
 from src.tools.path_utils import safe_run_dir, safe_run_id
 
 _SCOPES = ("session", "all")
@@ -62,40 +63,52 @@ def _session_of(run_root: Path) -> str | None:
 
 
 def _backtests_of(run_root: Path) -> list[dict[str, Any]]:
-    """Backtests a turn left: the run itself and its direct sub-directories.
-
-    A turn root that holds an archive manifest is a copy of one of its
-    sub-directories, so it is not listed twice.
-    """
-    dirs = [] if (run_root / ".archived_backtest.json").exists() else [run_root]
+    """List a turn's direct backtests and any otherwise unavailable root copy."""
     try:
-        dirs += sorted(d for d in run_root.iterdir() if _is_plain_dir(d))
+        dirs = sorted(d for d in run_root.iterdir() if _is_plain_dir(d))
     except OSError:
-        pass
+        dirs = []
+    root_card = _read_json(run_root / "run_card.json", run_root)
+    manifest_path = run_root / ARCHIVE_MANIFEST
+    archived = bool(root_card) and not manifest_path.is_symlink() and manifest_path.is_file()
+    source = _read_json(manifest_path, run_root).get("source_run_dir") if archived else None
+    duplicate = False
     found = []
     for directory in dirs:
         card = _read_json(directory / "run_card.json", run_root)
         if not card:
             continue
-        metrics = _as_dict(card.get("metrics"))
-        config = _as_dict(card.get("backtest"))
-        entry = {
-            "name": directory.name if directory != run_root else ".",
-            "run_dir": str(directory),
-            "start_date": config.get("start_date"),
-            "end_date": config.get("end_date"),
-            "metrics": {key: metrics[key] for key in _METRIC_KEYS if key in metrics},
-        }
-        rejected = _as_dict(card.get("structured_metrics")).get(
-            "unfilled_plan_rejections_by_symbol"
-        )
-        if rejected:
-            if len(json.dumps(rejected)) <= TOOL_RESULT_LIMIT // 8:
-                entry["unfilled_plan_rejections_by_symbol"] = rejected
-            else:
-                entry["unfilled_plan_rejections_by_symbol_omitted"] = True
-        found.append(entry)
+        # Only compare the recorded source to directories already found. Old
+        # manifests lack the full source path, so compare their run cards.
+        if archived and (source is None or source == str(directory)) and card == root_card:
+            duplicate = True
+        found.append(_backtest_summary(directory, directory.name, card))
+        if len(found) >= _MAX_BACKTESTS:
+            break
+    if root_card and not duplicate:
+        found.insert(0, _backtest_summary(run_root, ".", root_card))
     return found[:_MAX_BACKTESTS]
+
+
+def _backtest_summary(directory: Path, name: str, card: dict[str, Any]) -> dict[str, Any]:
+    metrics = _as_dict(card.get("metrics"))
+    config = _as_dict(card.get("backtest"))
+    entry = {
+        "name": name,
+        "run_dir": str(directory),
+        "start_date": config.get("start_date"),
+        "end_date": config.get("end_date"),
+        "metrics": {key: metrics[key] for key in _METRIC_KEYS if key in metrics},
+    }
+    rejected = _as_dict(card.get("structured_metrics")).get(
+        "unfilled_plan_rejections_by_symbol"
+    )
+    if rejected:
+        if len(json.dumps(rejected)) <= TOOL_RESULT_LIMIT // 8:
+            entry["unfilled_plan_rejections_by_symbol"] = rejected
+        else:
+            entry["unfilled_plan_rejections_by_symbol_omitted"] = True
+    return entry
 
 
 def _run_summary(run_root: Path) -> dict[str, Any]:
