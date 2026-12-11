@@ -17,6 +17,7 @@ FieldKind = Literal["raw", "derived"]
 RawFieldSpec = dict[str, object]
 DerivedCompute = Callable[[dict[str, pd.Series]], pd.Series]
 DerivedFieldSpec = dict[str, object]
+_GROWTH_LOOKBACK_DAYS = 365
 
 
 def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
@@ -31,12 +32,12 @@ def _lag_365d(series: pd.Series) -> pd.Series:
     A row-positional .shift(1) only reproduces a year-over-year lag when
     every row already sits exactly one annual period apart. The real pipeline
     (backtest.loaders.fundamentals_loader.load_fundamental_panel) densifies
-    every dependency to the daily price index before a derived field runs, so
+    every dependency to local calendar dates before a derived field runs, so
     a positional shift there compares yesterday to today, not this year to
     last -- reading as a flat 0% on ordinary days and a spurious one-day spike
     whenever a new filing updates the forward-filled value.
     """
-    shifted_index = series.index - pd.Timedelta(days=365)
+    shifted_index = series.index - pd.Timedelta(days=_GROWTH_LOOKBACK_DAYS)
     lagged = series.reindex(shifted_index, method="ffill")
     lagged.index = series.index
     return lagged
@@ -190,6 +191,7 @@ DERIVED_FIELDS: dict[str, DerivedFieldSpec] = {
     # panel, not one row per annual period_end.
     "asset_growth": {
         "dependencies": ["total_assets"],
+        "lookback_days": _GROWTH_LOOKBACK_DAYS,
         "compute": lambda data: _safe_divide(
             data["total_assets"].astype("float64"),
             _lag_365d(data["total_assets"].astype("float64")),
@@ -202,6 +204,7 @@ DERIVED_FIELDS: dict[str, DerivedFieldSpec] = {
     # period_end.
     "revenue_growth": {
         "dependencies": ["revenue"],
+        "lookback_days": _GROWTH_LOOKBACK_DAYS,
         "compute": lambda data: _safe_divide(
             data["revenue"].astype("float64"),
             _lag_365d(data["revenue"].astype("float64")),
@@ -215,6 +218,7 @@ DERIVED_FIELDS: dict[str, DerivedFieldSpec] = {
     # lag for the same daily-densified-panel reason as asset_growth above.
     "earnings_growth": {
         "dependencies": ["net_income"],
+        "lookback_days": _GROWTH_LOOKBACK_DAYS,
         "compute": lambda data: _safe_divide(
             data["net_income"].astype("float64")
             - _lag_365d(data["net_income"].astype("float64")),
