@@ -17,6 +17,7 @@ FieldKind = Literal["raw", "derived"]
 RawFieldSpec = dict[str, object]
 DerivedCompute = Callable[[dict[str, pd.Series]], pd.Series]
 DerivedFieldSpec = dict[str, object]
+_GROWTH_LOOKBACK_DAYS = 365
 
 
 def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
@@ -25,20 +26,22 @@ def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     return numerator.astype("float64") / clean_denominator
 
 
-def _lag_365d(series: pd.Series) -> pd.Series:
-    """Look up each row's value from ~1 year earlier via an as-of match.
+def _lag_fundamental_days(
+    values: pd.Series | pd.DataFrame, days: int = _GROWTH_LOOKBACK_DAYS
+) -> pd.Series | pd.DataFrame:
+    """Look up values or units from earlier calendar dates via an as-of match.
 
     A row-positional .shift(1) only reproduces a year-over-year lag when
     every row already sits exactly one annual period apart. The real pipeline
     (backtest.loaders.fundamentals_loader.load_fundamental_panel) densifies
-    every dependency to the daily price index before a derived field runs, so
+    every dependency to local calendar dates before a derived field runs, so
     a positional shift there compares yesterday to today, not this year to
     last -- reading as a flat 0% on ordinary days and a spurious one-day spike
     whenever a new filing updates the forward-filled value.
     """
-    shifted_index = series.index - pd.Timedelta(days=365)
-    lagged = series.reindex(shifted_index, method="ffill")
-    lagged.index = series.index
+    shifted_index = values.index - pd.Timedelta(days=days)
+    lagged = values.reindex(shifted_index, method="ffill")
+    lagged.index = values.index
     return lagged
 
 
@@ -55,6 +58,7 @@ RAW_FIELDS: dict[str, RawFieldSpec] = {
         "statement": "IS",
         "description": "Gross profit; derived as revenue minus cogs when not directly reported.",
         "dependencies": ["revenue", "cogs"],
+        "require_matching_sec_units": True,
         "compute": lambda data: data["revenue"] - data["cogs"],
     },
     "operating_income": {
@@ -175,36 +179,43 @@ SEC_CONCEPT_MAP: dict[str, list[str]] = {
 DERIVED_FIELDS: dict[str, DerivedFieldSpec] = {
     "roe": {
         "dependencies": ["net_income", "total_equity"],
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(data["net_income"], data["total_equity"]),
     },
     "roa": {
         "dependencies": ["net_income", "total_assets"],
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(data["net_income"], data["total_assets"]),
     },
     "gross_profitability": {
         "dependencies": ["gross_profit", "total_assets"],
-        "compute": lambda data: _safe_divide(data["gross_profit"], data["total_assets"]),
+        "require_matching_sec_units": True,
+        "compute": lambda data: _safe_divide(
+            data["gross_profit"], data["total_assets"]
+        ),
     },
-    # Year-over-year growth, looked up by calendar lag (see _lag_365d) rather
-    # than row position, since the real pipeline feeds this a daily-densified
-    # panel, not one row per annual period_end.
+    # The loader passes a daily panel, so growth uses a calendar lag.
     "asset_growth": {
         "dependencies": ["total_assets"],
+        "lookback_days": _GROWTH_LOOKBACK_DAYS,
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(
             data["total_assets"].astype("float64"),
-            _lag_365d(data["total_assets"].astype("float64")),
+            _lag_fundamental_days(data["total_assets"].astype("float64")),
         )
         - 1,
     },
     # Year-over-year revenue growth, looked up by the same calendar lag as
-    # asset_growth (see _lag_365d) rather than row position, since the real
+    # asset_growth rather than row position, since the real
     # pipeline feeds this a daily-densified panel, not one row per annual
     # period_end.
     "revenue_growth": {
         "dependencies": ["revenue"],
+        "lookback_days": _GROWTH_LOOKBACK_DAYS,
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(
             data["revenue"].astype("float64"),
-            _lag_365d(data["revenue"].astype("float64")),
+            _lag_fundamental_days(data["revenue"].astype("float64")),
         )
         - 1,
     },
@@ -215,14 +226,17 @@ DERIVED_FIELDS: dict[str, DerivedFieldSpec] = {
     # lag for the same daily-densified-panel reason as asset_growth above.
     "earnings_growth": {
         "dependencies": ["net_income"],
+        "lookback_days": _GROWTH_LOOKBACK_DAYS,
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(
             data["net_income"].astype("float64")
-            - _lag_365d(data["net_income"].astype("float64")),
-            _lag_365d(data["net_income"].astype("float64")).abs(),
+            - _lag_fundamental_days(data["net_income"].astype("float64")),
+            _lag_fundamental_days(data["net_income"].astype("float64")).abs(),
         ),
     },
     "accruals": {
         "dependencies": ["net_income", "cfo", "total_assets"],
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(
             data["net_income"] - data["cfo"],
             data["total_assets"],
@@ -230,6 +244,7 @@ DERIVED_FIELDS: dict[str, DerivedFieldSpec] = {
     },
     "leverage": {
         "dependencies": ["total_debt", "total_equity"],
+        "require_matching_sec_units": True,
         "compute": lambda data: _safe_divide(data["total_debt"], data["total_equity"]),
     },
 }
