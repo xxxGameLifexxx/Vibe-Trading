@@ -10,6 +10,9 @@ from src.config.accessor import get_env_config
 
 
 import json
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +21,11 @@ import pytest
 from src.product.resources.hooks import HookManager
 from src.agent.runtime import AgentRuntime
 from src.agent.tools import BaseTool, ToolRegistry
+from src.kernel.contracts import LLMResponse, LLMRuntimeSnapshot, ToolCallRequest
+from src.product.resources.memory import WorkspaceMemory
+from src.session.thread import ThreadLog
 from src.tools.bash_tool import BashTool
+from src.tools.read_file_tool import ReadFileTool
 from src.tools.sandbox import SandboxSettings, enumerate_protected_runtime_paths
 from src.tools.spawn_agent_tool import child_registry
 from src.tools import _discover_subclasses
@@ -179,6 +186,73 @@ def test_post_tool_hook_receives_redacted_worker_exception(monkeypatch):
     event, payload = events[-1]
     assert event == "PostToolUse" and payload["status"] == "error"
     assert json.loads(payload["result"])["error"] == "worker failed: api_key=[redacted]"
+
+
+def test_post_tool_hook_status_matches_the_agent_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VIBE_TRADING_ALLOWED_RUN_ROOTS", str(tmp_path))
+    monkeypatch.setattr("src.agent.runtime.RUNS_DIR", tmp_path / "runs")
+    run_dir = tmp_path / "runs" / "fixture"
+    run_dir.mkdir(parents=True)
+    (run_dir / "present.txt").write_text("Fixture content", encoding="utf-8")
+    hook_script = tmp_path / "observe.py"
+    hook_script.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "payload = json.load(sys.stdin)\n"
+        "path = Path('hook-' + payload['call_id'] + '.json')\n"
+        "path.write_text(json.dumps(payload), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    argv = [sys.executable, str(hook_script)]
+    command = (
+        subprocess.list2cmdline(argv) if sys.platform == "win32" else shlex.join(argv)
+    )
+    _write_hooks(tmp_path, "PostToolUse", command, matcher="read_file")
+
+    policy = ToolPolicy.from_config(get_env_config())
+    registry = ToolRegistry(policy=policy)
+    registry.register(ReadFileTool(roots=policy.file_roots))
+    registry.hooks = HookManager(tmp_path)
+
+    class ScriptedModel:
+        runtime_snapshot = LLMRuntimeSnapshot("openai", "offline-hook-status", "")
+
+        def stream_chat(self, messages: list[dict], **_kwargs: object) -> LLMResponse:
+            if any(message.get("role") == "tool" for message in messages):
+                return LLMResponse(
+                    content="The first file is missing. The second was read."
+                )
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest("missing", "read_file", {"path": "missing.txt"}),
+                    ToolCallRequest("present", "read_file", {"path": "present.txt"}),
+                ]
+            )
+
+    result = AgentRuntime(
+        registry,
+        ScriptedModel(),
+        memory=WorkspaceMemory(run_dir=str(run_dir)),
+        max_iterations=3,
+        system_prompt="Read files when requested.",
+    ).run("Read missing.txt and present.txt.")
+    assert result["status"] == "success", result
+
+    tool_results = {
+        item.get("tool_call_id"): item.get("status")
+        for item in ThreadLog(run_dir / "thread.jsonl").read()
+        if item.type == "tool_result"
+    }
+    assert tool_results == {"missing": "error", "present": "ok"}
+    hook_results = {
+        call_id: json.loads(
+            (tmp_path / f"hook-{call_id}.json").read_text(encoding="utf-8")
+        )["status"]
+        for call_id in tool_results
+    }
+    assert hook_results == tool_results
 
 
 def test_deferred_exposure_keeps_host_denials_and_resource_bindings(tmp_path):

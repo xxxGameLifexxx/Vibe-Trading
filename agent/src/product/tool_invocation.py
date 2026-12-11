@@ -87,6 +87,8 @@ def prepare_tool_call(
         ), decision.elapsed_ms)
 
     def post_result(result: str, status: str) -> None:
+        if status == "ok" and not _is_tool_success(result):
+            status = "error"
         hooks.run("PostToolUse", {
             **payload, "result": redact_tool_result(result), "status": status,
         })
