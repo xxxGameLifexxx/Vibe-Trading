@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator, List, Optional
 
+from src.memory.content_identity import _same_saved_payload, content_hash
 from src.product.resources.frontmatter import parse_frontmatter
 from src.config.paths import get_runtime_root
 
@@ -32,12 +33,6 @@ _LOCK_TIMEOUT_S = 5.0
 # Sliding window for content deduplication (seconds).
 # Catches rapid-fire duplicates from retry loops or parallel agent calls.
 DEDUP_WINDOW_SECONDS = 30.0
-
-
-def content_hash(name: str, description: str, content: str = "") -> str:
-    """Generate deterministic hash for deduplication."""
-    payload = f"{name.strip().lower()}|{description.strip().lower()}|{content.strip().lower()}"
-    return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
 
 @contextmanager
@@ -501,12 +496,18 @@ class PersistentMemory:
         """
         return self._reserve_recent_hash(content_hash(name, description, content), _time.time())
 
-    def _reserve_recent_hash(self, key: str, now: float) -> bool:
+    def _reserve_recent_hash(
+        self, key: str, now: float, *, matches_current: bool = True
+    ) -> bool:
         """Return whether the key is already reserved, reserving it otherwise."""
         with self._recent_hashes_lock:
             self._cleanup_expired_hashes(now)
             previous = self._recent_hashes.get(key)
-            if previous is not None and now - previous < DEDUP_WINDOW_SECONDS:
+            if (
+                matches_current
+                and previous is not None
+                and now - previous < DEDUP_WINDOW_SECONDS
+            ):
                 return True
             self._recent_hashes[key] = now
             return False
@@ -579,21 +580,31 @@ class PersistentMemory:
             f"---\n\n"
             f"{clean_content}"
         )
-        recorded_hash = content_hash(name, description, content) if _is_quality_enabled() else None
+        recorded_hash = None
         recorded_at = _time.time()
-        if recorded_hash is not None and self._reserve_recent_hash(recorded_hash, recorded_at):
-            logger.debug(
-                "Duplicate memory write blocked within %.0fs window: %s",
-                DEDUP_WINDOW_SECONDS,
-                name,
-            )
-            return None
         try:
             with memory_lock(self._dir) as acquired:
                 if not acquired:
                     logger.warning(
                         "add(%s): lock timeout, best-effort write", stripped_name
                     )
+                if _is_quality_enabled():
+                    # A historical payload is a duplicate only if it is still
+                    # the saved content at this destination. Another category,
+                    # a replacement, or a deletion must not suppress a save.
+                    payload_hash = content_hash(name, description, content)
+                    recorded_hash = f"{path.relative_to(self._dir).as_posix()}:{payload_hash}"
+                    if self._reserve_recent_hash(
+                        recorded_hash,
+                        recorded_at,
+                        matches_current=_same_saved_payload(path, frontmatter),
+                    ):
+                        logger.debug(
+                            "Duplicate memory write blocked within %.0fs window: %s",
+                            DEDUP_WINDOW_SECONDS,
+                            name,
+                        )
+                        return None
                 path.write_text(frontmatter, encoding="utf-8")
                 # path.relative_to(self._dir), not path.name: under
                 # VT_MEMORY_HIERARCHY the file lives at
@@ -658,6 +669,11 @@ class PersistentMemory:
                     if self._recent_hashes.get(recorded_hash) == recorded_at:
                         del self._recent_hashes[recorded_hash]
             raise
+        if recorded_hash is not None:
+            # The public duplicate check tracks successful saves across categories.
+            with self._recent_hashes_lock:
+                previous = self._recent_hashes.get(payload_hash, recorded_at)
+                self._recent_hashes[payload_hash] = max(previous, recorded_at)
         return path
 
     def remove(self, name: str, memory_type: str | None = None) -> bool:
