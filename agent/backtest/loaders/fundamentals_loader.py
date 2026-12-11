@@ -4,10 +4,12 @@ The loader's core invariant is point-in-time safety: values become visible on
 their SEC ``filed`` date, never on ``period_end``. Phase 1 implements the SEC
 branch only. ``freq="ttm"`` uses a pragmatic Phase-1 approximation: known
 income-statement and cash-flow concepts are rolling four-quarter sums keyed by
-``period_end`` and anchored by the latest ``filed`` date in the rolling window;
-balance-sheet and share-count concepts use the latest quarterly value. SEC
-companyfacts can mix true-quarter, year-to-date, and annual facts, so upstream
-schema normalization may still be needed for issuer-specific precision.
+``period_end`` and anchored by the latest ``filed`` date in the rolling window.
+Balance-sheet concepts use the latest quarterly value. Weighted-average
+diluted shares use the latest filed count for the requested annual or quarterly
+span, with ``ttm`` using the quarterly count. SEC companyfacts can mix
+true-quarter, year-to-date, and annual facts, so upstream schema normalization
+may still be needed for issuer-specific precision.
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ def _extract_concept_series(
     freq: str,
     *,
     pit: bool = True,
+    nonadditive_duration: bool = False,
 ) -> pd.DataFrame:
     """Extract a sparse ``period_end``/``filed``/``value`` series.
 
@@ -60,6 +63,8 @@ def _extract_concept_series(
         freq: ``"annual"``, ``"quarterly"``, or ``"ttm"``.
         pit: When true, duplicate ``period_end`` rows keep the earliest filing;
             when false, they keep the latest filing for research mode.
+        nonadditive_duration: Select the reported annual or quarterly span
+            of a duration value such as weighted-average diluted shares.
 
     Returns:
         DataFrame with ``period_end``, ``filed``, and ``value`` columns.
@@ -122,6 +127,10 @@ def _extract_concept_series(
         else:
             df = _quarterly_flow_frames(df, duration)
     else:
+        if nonadditive_duration:
+            bounds = ANNUAL_SPAN_DAYS if freq == "annual" else QUARTER_SPAN_DAYS
+            duration = (df["period_end"] - df["period_start"]).dt.days
+            df = df[duration.between(*bounds)]
         df = df.sort_values(["period_end", "filed", "_concept_order"])
 
     df = df.drop_duplicates(subset=["period_end"], keep=keep).sort_values("period_end")
@@ -483,6 +492,9 @@ def _load_symbol_raw_frame(
         end_date=end,
         fields=raw_fields,
         fetch=fetch,
+        source_revision=(
+            "sec-diluted-shares-span-v1" if "shares_diluted" in raw_fields else None
+        ),
     )
     if cached is None:
         return _empty_field_frame(index, raw_fields)
@@ -512,7 +524,13 @@ def _fetch_symbol_raw_frame(
         if not concepts:
             logger.warning("SEC concept miss for %s field %s: no aliases configured", symbol, field)
             continue
-        sparse = _extract_concept_series(facts, concepts, freq, pit=pit)
+        sparse = _extract_concept_series(
+            facts,
+            concepts,
+            freq,
+            pit=pit,
+            nonadditive_duration=field == "shares_diluted",
+        )
         if sparse.empty:
             logger.warning(
                 "SEC concept miss for %s field %s: aliases=%s",
