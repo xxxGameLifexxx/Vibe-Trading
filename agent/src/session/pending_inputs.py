@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
+from src.session.models import Attempt
 from src.session.store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -267,15 +268,14 @@ class PendingInputQueue:
         session_id: str,
         thread_items: Iterable[Any],
         *,
-        turn_prompt: Callable[[str], Optional[str]],
+        load_attempt: Callable[[str], Optional[Attempt]],
     ) -> List[PendingInput]:
         """Settle claims a previous process left behind.
 
         Args:
             session_id: Session ID.
             thread_items: The session's thread items used as evidence of delivery.
-            turn_prompt: Callable mapping a turn ID to its attempt's prompt, or None if no attempt
-                exists.
+            load_attempt: Callable mapping a turn ID to its persisted attempt, if available.
 
         Returns:
             The inputs found delivered and removed. Undelivered claims are released.
@@ -290,7 +290,7 @@ class PendingInputQueue:
             for item in items:
                 if item.claimed_by is None:
                     kept.append(item)
-                elif _was_delivered(item, thread_items, turn_prompt):
+                elif _was_delivered(item, thread_items, load_attempt):
                     delivered.append(item)
                 else:
                     kept.append(item.unclaimed())
@@ -335,18 +335,44 @@ class PendingInputQueue:
 def _was_delivered(
     item: PendingInput,
     thread_items: List[Any],
-    turn_prompt: Callable[[str], Optional[str]],
+    load_attempt: Callable[[str], Optional[Attempt]],
 ) -> bool:
+    turn_id = item.claimed_by
+    if turn_id is None:
+        return False
     after = item.claimed_after_seq if item.claimed_after_seq is not None else 0
+    recorded_input_ids = set()
+    legacy_user_match = False
     for thread_item in thread_items:
         if (
             thread_item.type == "user"
-            and thread_item.turn_id == item.claimed_by
+            and thread_item.turn_id == turn_id
             and thread_item.seq > after
-            and thread_item.get("content") == item.content
         ):
-            return True
-    return turn_prompt(item.claimed_by) == item.content
+            input_id = thread_item.get("input_id")
+            if input_id is not None:
+                recorded_input_ids.add(input_id)
+            elif thread_item.get("content") == item.content:
+                legacy_user_match = True
+    if item.input_id in recorded_input_ids:
+        return True
+
+    attempt = load_attempt(turn_id)
+    if attempt is not None and attempt.queued_input_id is not None:
+        return attempt.queued_input_id == item.input_id
+    if recorded_input_ids:
+        return False
+    if after > 0:
+        # Older in-turn deliveries lacked IDs in their committed user items.
+        return legacy_user_match
+
+    # Older standalone attempts stored the prompt before attempts had a queue ID.
+    return (
+        attempt is not None
+        and item.claimed_after_seq == 0
+        and turn_id != item.queued_during
+        and attempt.prompt == item.content
+    )
 
 
 class QueuedInputDelivery:
