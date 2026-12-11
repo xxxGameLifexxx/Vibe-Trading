@@ -166,7 +166,8 @@ class ToolInvocation:
         cache = self.successful_reads
         key = None
         # The node cache outlives the ledger and cannot grant identity in a retry.
-        if readonly and cache is not None and tool_name != "search_symbol":
+        # Background commands can finish between polls without another tool call.
+        if readonly and cache is not None and tool_name not in {"search_symbol", "check_background"}:
             tool = self.env.registry.get(tool_name)
             bind_workspace = getattr(tool, "workspace_arguments", None)
             normalized, refusal = bind_workspace(effective_args) if bind_workspace else (effective_args, None)
