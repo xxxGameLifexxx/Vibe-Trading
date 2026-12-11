@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -364,6 +365,103 @@ def test_attribution_market_neutral_pair_degrades_instead_of_crashing(
     sectors = {sector["sector"]: sector for sector in brinson["sectors"]}
     assert sectors["invested"]["portfolio_weight"] == pytest.approx(1.0, abs=1e-9)
     assert any("invested/cash" in note for note in data["notes"])
+
+
+@pytest.fixture
+def unpriced_external_run(tmp_path: Path) -> Path:
+    run_dir = tmp_path / "runs" / "attr-unpriced"
+    _write_config(run_dir, [SYMBOL_A], benchmark="SPY.US")
+    _write_csv(
+        run_dir / "artifacts" / "metrics.csv",
+        ["benchmark_kind", "benchmark_ticker"],
+        [["external", "SPY.US"]],
+    )
+    return run_dir
+
+
+@pytest.mark.parametrize(
+    ("position_weight", "account_return", "sleeve_return"),
+    [(0.5, 0.10, 0.20), (1.0, 0.10, 0.10), (-0.5, -0.10, -0.20), (1.25, 0.10, 0.08)],
+    ids=["partial", "full", "short", "leveraged"],
+)
+def test_attribution_invested_cash_reconciles_to_saved_account_return(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unpriced_external_run: Path,
+    position_weight: float,
+    account_return: float,
+    sleeve_return: float,
+) -> None:
+    client = _client(tmp_path, monkeypatch)
+    dates = _trading_dates(2)
+    artifacts = unpriced_external_run / "artifacts"
+    _write_equity(
+        unpriced_external_run,
+        dates,
+        np.array([0.0, account_return]),
+        np.array([0.0, 0.02]),
+    )
+    _write_csv(
+        artifacts / "positions.csv",
+        ["timestamp", SYMBOL_A],
+        [[dates[0], position_weight]],
+    )
+    # Missing symbol prices select the fallback. Read the saved equity marks as
+    # the oracle independently of the compounding and attribution weights.
+    with (artifacts / "equity.csv").open(encoding="utf-8", newline="") as handle:
+        first, last = csv.DictReader(handle)
+    expected_portfolio = float(Decimal(last["equity"]) / Decimal(first["equity"]) - 1)
+    expected_benchmark = float(
+        Decimal(last["benchmark_equity"]) / Decimal(first["benchmark_equity"]) - 1
+    )
+    expected_active = expected_portfolio - expected_benchmark
+
+    response = client.get("/runs/attr-unpriced/attribution")
+
+    assert response.status_code == 200
+    brinson = response.json()["brinson"]
+    assert brinson["mode"] == "invested_cash"
+    assert brinson["portfolio_return"] == expected_portfolio
+    assert brinson["benchmark_return"] == expected_benchmark
+    assert brinson["active_return"] == pytest.approx(expected_active, abs=1e-9)
+    assert sum(
+        brinson[key] for key in ("allocation", "selection", "interaction")
+    ) == pytest.approx(expected_active, abs=1e-9)
+    assert sum(sector["total"] for sector in brinson["sectors"]) == pytest.approx(
+        expected_active, abs=1e-9
+    )
+    sectors = {sector["sector"]: sector for sector in brinson["sectors"]}
+    assert sectors["invested"]["portfolio_weight"] == abs(position_weight)
+    assert sectors["invested"]["portfolio_return"] == sleeve_return
+    assert sectors["Cash"]["portfolio_weight"] == 1.0 - abs(position_weight)
+    assert sectors["Cash"]["portfolio_return"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "position_weight", [None, 0.0, 1e-12], ids=["absent", "flat", "below-floor"]
+)
+def test_attribution_invested_cash_requires_measurable_exposure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unpriced_external_run: Path,
+    position_weight: float | None,
+) -> None:
+    client = _client(tmp_path, monkeypatch)
+    dates = _trading_dates(2)
+    _write_equity(
+        unpriced_external_run, dates, np.array([0.0, 0.10]), np.array([0.0, 0.02])
+    )
+    if position_weight is not None:
+        _write_csv(
+            unpriced_external_run / "artifacts" / "positions.csv",
+            ["timestamp", SYMBOL_A],
+            [[dates[0], position_weight]],
+        )
+
+    response = client.get("/runs/attr-unpriced/attribution")
+
+    assert response.status_code == 200
+    assert response.json()["brinson"] is None
 
 
 def test_attribution_benchmark_equity_starting_at_zero_skips_brinson(

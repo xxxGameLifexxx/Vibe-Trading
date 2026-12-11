@@ -755,7 +755,7 @@ def _attribution_brinson_invested_cash_mode(
     portfolio_returns: List[float],
     notes: List[str],
 ) -> Optional[Dict[str, Any]]:
-    """Invested/cash fallback Brinson when class-level returns are unavailable."""
+    """Infer an invested sleeve return from account returns and zero cash return."""
     invested_weight = math.fsum(abs(weight) for weight in weights.values())
     if invested_weight < _ATTRIBUTION_MIN_INVESTED_WEIGHT:
         notes.append("brinson attribution skipped: all position weights are zero")
@@ -764,9 +764,14 @@ def _attribution_brinson_invested_cash_mode(
     for value in portfolio_returns:
         if math.isfinite(value):
             portfolio_wealth *= 1.0 + value
-    invested_return = portfolio_wealth - 1.0
+    portfolio_return = portfolio_wealth - 1.0
+    invested_return = portfolio_return / invested_weight
 
-    notes.append("brinson attribution degraded to invested/cash decomposition")
+    notes.append(
+        "brinson attribution uses the invested/cash fallback. The invested sleeve "
+        "return is inferred from the recorded portfolio return and gross invested "
+        "weight, assuming zero cash return."
+    )
     return _attribution_run_brinson(
         "invested_cash",
         {"invested": invested_weight, "Cash": 1.0 - invested_weight},
