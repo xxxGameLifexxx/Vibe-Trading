@@ -12,6 +12,7 @@ schema normalization may still be needed for issuer-specific precision.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import logging
 from collections.abc import Iterable
@@ -172,7 +173,7 @@ def _ffill_pit(series: pd.DataFrame, index: pd.DatetimeIndex) -> pd.Series:
 
     Args:
         series: DataFrame containing ``filed`` and ``value`` columns.
-        index: Target dates.
+        index: Timezone-naive local calendar dates.
 
     Returns:
         Dense Series indexed like ``index``.
@@ -206,6 +207,11 @@ def load_fundamental_panel(
 ) -> dict[str, pd.DataFrame]:
     """Load SEC fundamental fields as dense date-by-symbol panels.
 
+    SEC filing dates and field lookbacks are matched to the target's local
+    calendar dates. The facts provide daily visibility. Derived fields can
+    read history before the output window, and the panels retain the original
+    requested index.
+
     Args:
         symbols: Tickers to load.
         fields: Unified schema field names, raw or derived.
@@ -233,8 +239,29 @@ def load_fundamental_panel(
     target_index = _target_index(start, end, index)
     schema = _load_schema()
     requested_fields = [_resolve_field_name(schema, field) for field in fields]
-    raw_fields = sorted(_collect_raw_fields(schema, requested_fields))
+    required_raw_fields, history_days = _collect_panel_requirements(
+        schema, requested_fields
+    )
+    raw_fields = sorted(required_raw_fields)
     symbol_list = list(symbols)
+
+    # Drop the zone without converting dates. SEC facts are dated by day, and
+    # subtracting days on this calendar keeps lag dates stable across DST.
+    output_dates = target_index.tz_localize(None).normalize()
+    unique_dates = output_dates.dropna().unique()
+    calculation_index = unique_dates
+    for days in sorted(history_days):
+        calculation_index = calculation_index.union(
+            unique_dates - pd.Timedelta(days=days)
+        )
+    calculation_index = calculation_index.sort_values()
+
+    # The calendar tag excludes legacy caches of aligned timestamps. The
+    # digest separates requests with the same bounds and different input dates.
+    digest = hashlib.sha256(calculation_index.asi8.tobytes()).hexdigest()
+    cache_timeframe = (
+        f"{freq}:pit={int(pit)}:filed-date:{calculation_index.dtype}:{digest}"
+    )
 
     ciks = _resolve_ciks(symbol_list)
     symbol_raw_frames = {
@@ -247,7 +274,8 @@ def load_fundamental_panel(
             end=end,
             freq=freq,
             pit=pit,
-            index=target_index,
+            index=calculation_index,
+            cache_timeframe=cache_timeframe,
         )
         for symbol in symbol_list
     }
@@ -256,7 +284,7 @@ def load_fundamental_panel(
     for field in raw_fields:
         panels[field] = pd.DataFrame(
             {symbol: symbol_raw_frames[symbol][field] for symbol in symbol_list},
-            index=target_index,
+            index=calculation_index,
             columns=symbol_list,
         )
 
@@ -282,17 +310,24 @@ def load_fundamental_panel(
             return panels[field]
         derived = _derived_field(schema, field)
         if derived is None:
-            panels[field] = _empty_panel(target_index, symbol_list)
+            panels[field] = _empty_panel(calculation_index, symbol_list)
             return panels[field]
         deps = {
-            _resolve_field_name(schema, dep): panel_for(_resolve_field_name(schema, dep))
+            _resolve_field_name(schema, dep): panel_for(
+                _resolve_field_name(schema, dep)
+            )
             for dep in _derived_dependencies(derived)
         }
         computed = _compute_derived(derived, deps)
-        panels[field] = computed.reindex(index=target_index, columns=symbol_list)
+        panels[field] = computed.reindex(index=calculation_index, columns=symbol_list)
         return panels[field]
 
-    return {field: panel_for(field) for field in requested_fields}
+    return {
+        field: panel_for(field)
+        .reindex(output_dates)
+        .set_axis(target_index, axis="index")
+        for field in requested_fields
+    }
 
 
 def _form_allowed(form: str, freq: str) -> bool:
@@ -355,29 +390,37 @@ def _resolve_field_name(schema: Any, field: str) -> str:
     return normalized
 
 
-def _collect_raw_fields(schema: Any, fields: Iterable[str]) -> set[str]:
+def _collect_panel_requirements(
+    schema: Any,
+    fields: Iterable[str],
+) -> tuple[set[str], set[int]]:
+    """Collect raw inputs and cumulative day offsets of their dependencies."""
     raw: set[str] = set()
+    history_days: set[int] = set()
     visiting: set[str] = set()
 
-    def visit(field: str) -> None:
+    def visit(field: str) -> set[int]:
         if field in visiting:
             raise ValueError(f"cyclic derived fundamental field: {field}")
         visiting.add(field)
-        derived = _derived_field(schema, field)
-        if derived is None:
+        spec = _derived_field(schema, field)
+        if spec is None:
             raw.add(field)
             spec = _raw_field_spec(schema, field)
-            if spec is not None:
-                for dep in _spec_get(spec, "dependencies") or ():
-                    visit(_resolve_field_name(schema, str(dep)))
-        else:
-            for dep in _derived_dependencies(derived):
-                visit(_resolve_field_name(schema, dep))
+
+        offsets = {0}
+        for dep in _derived_dependencies(spec):
+            offsets.update(visit(_resolve_field_name(schema, dep)))
+        lookback_days = _spec_get(spec, "lookback_days")
+        if lookback_days:
+            offsets |= {days + lookback_days for days in offsets}
         visiting.remove(field)
+        return offsets
 
     for field in fields:
-        visit(field)
-    return raw
+        history_days.update(visit(field))
+    history_days.discard(0)
+    return raw, history_days
 
 
 def _derived_field(schema: Any, field: str) -> Any | None:
@@ -460,6 +503,7 @@ def _load_symbol_raw_frame(
     freq: str,
     pit: bool,
     index: pd.DatetimeIndex,
+    cache_timeframe: str,
 ) -> pd.DataFrame:
     if cik is None:
         return _empty_field_frame(index, raw_fields)
@@ -478,7 +522,7 @@ def _load_symbol_raw_frame(
     cached = cached_loader_fetch(
         source="sec_fundamentals",
         symbol=symbol,
-        timeframe=f"{freq}:pit={int(pit)}",
+        timeframe=cache_timeframe,
         start_date=start,
         end_date=end,
         fields=raw_fields,
