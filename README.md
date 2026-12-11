@@ -244,6 +244,8 @@ A missing interior return or non-positive/non-finite model wealth makes the peri
 
 The loader supports **27 market-data sources**. With `source: "auto"`, it infers the market from the symbol and tries the configured sources in order. A backtest retries only symbols with no bars left after price validation and aggregation. An explicit `local` source or a `local:` symbol never falls back to the network.
 
+With the optional loader cache enabled, settled requests reuse data for the same source, symbol, interval, fields and exact range boundaries. After upgrading, the first request for each range refetches data because older cache entries could contain a partial day. Older files stay on disk.
+
 | Market | How a request is filled |
 |---|---|
 | A-shares and Hong Kong | Start with Tencent. If it cannot supply the bars, try Eastmoney and then the remaining sources for that market. |

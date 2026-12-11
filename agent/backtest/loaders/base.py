@@ -581,7 +581,9 @@ _LOADER_CACHE_TRUE_VALUES = {"1", "true", "yes", "on"}
 # actual adjustment stamp. Older entries may contain artificial return jumps.
 # v9: SEC successor/predecessor facts extend historical coverage. Old cached
 # panels may omit the predecessor's filings and must be rebuilt.
-_LOADER_CACHE_VERSION = 9
+# v10: range keys preserve both request boundaries. Older date-only keys may
+# contain results from timed requests on the same day.
+_LOADER_CACHE_VERSION = 10
 _LOADER_FRAME_METADATA_ATTRS = ("quote_currency", "currency_conversion", "adjustment")
 
 
@@ -795,18 +797,14 @@ def _loader_cache_payload(
         "source": str(source),
         "symbol": str(symbol),
         "timeframe": str(timeframe),
-        "start_date": _normalize_cache_date(start_date),
-        "end_date": _normalize_cache_date(end_date),
+        "start_date": str(start_date),
+        "end_date": str(end_date),
         "fields": [str(field) for field in (fields or ())],
     }
     if _ALLOW_NEGATIVE_OHLC.get():
         # Strict cache entries may already have dropped the signed bars.
         payload["allow_nonpositive_prices"] = True
     return payload
-
-
-def _normalize_cache_date(value: str) -> str:
-    return pd.Timestamp(value).strftime("%Y-%m-%d")
 
 
 def _sanitize_cache_segment(value: str) -> str:
